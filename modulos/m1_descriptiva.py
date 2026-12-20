@@ -1,0 +1,1108 @@
+import math
+import numpy as np
+import pandas as pd
+import streamlit as st
+import matplotlib.pyplot as plt
+import seaborn as sns
+from utils.componentes_ui import registrar_resultado_analisis, renderizar_flujo_pedagogico
+
+
+def calcular_estadisticos_completos(serie: pd.Series) -> dict:
+    """Calcula medidas de tendencia central, posición, dispersión y forma."""
+    s = serie.dropna()
+    n = len(s)
+    if n == 0:
+        return {}
+    media = s.mean()
+    mediana = s.median()
+    modas = s.mode()
+    if len(modas) == 0 or len(modas) == n:
+        moda_str = "Amodal (sin repetición)"
+    else:
+        tipo_m = "Unimodal" if len(modas) == 1 else ("Bimodal" if len(modas) == 2 else "Multimodal")
+        vals = ", ".join([f"{m:.4g}" for m in modas.iloc[:4]])
+        moda_str = f"{vals} ({tipo_m})"
+
+    desv_media = np.mean(np.abs(s - media))
+    var_m = s.var(ddof=1) if n > 1 else 0.0
+    std_m = s.std(ddof=1) if n > 1 else 0.0
+    sem = std_m / math.sqrt(n) if n > 0 else 0.0
+    cv = (std_m / abs(media) * 100) if media != 0 else np.nan
+    q1 = s.quantile(0.25)
+    q3 = s.quantile(0.75)
+    iqr = q3 - q1
+    minimo = s.min()
+    maximo = s.max()
+    rango = maximo - minimo
+    asimetria = s.skew() if n > 2 else np.nan
+    curtosis = s.kurt() if n > 3 else np.nan
+
+    return {
+        "n (Conteo)": n,
+        "Media (x̄)": round(media, 4),
+        "Mediana (Q2)": round(mediana, 4),
+        "Moda (Mo)": moda_str,
+        "Mínimo": round(minimo, 4),
+        "Máximo": round(maximo, 4),
+        "Rango (R)": round(rango, 4),
+        "Desviación Media (DM)": round(desv_media, 4),
+        "Varianza muestral (s²)": round(var_m, 4),
+        "Desv. Estándar (s)": round(std_m, 4),
+        "Error Estándar (SEM)": round(sem, 4),
+        "Coef. Variación (CV %)": round(cv, 2) if not np.isnan(cv) else np.nan,
+        "Cuartil 1 (Q1)": round(q1, 4),
+        "Cuartil 3 (Q3)": round(q3, 4),
+        "Rango Intercuartílico (IQR)": round(iqr, 4),
+        "Asimetría (Skewness)": round(asimetria, 4) if not np.isnan(asimetria) else np.nan,
+        "Curtosis": round(curtosis, 4) if not np.isnan(curtosis) else np.nan,
+    }
+
+
+def calcular_cuantil_tabla_discreta(valores_unicos: np.ndarray, freq_acum: np.ndarray, n: int, fraccion: float):
+    """
+    Calcula un cuantil (mediana, cuartil, decil, percentil) sobre una tabla de frecuencias discretas.
+    Retorna (valor_calculado, posicion_objetivo, explicacion_paso).
+    """
+    pos = fraccion * n
+    idx = int(np.searchsorted(freq_acum, pos, side='left'))
+    if idx >= len(valores_unicos):
+        idx = len(valores_unicos) - 1
+
+    fi_actual = int(freq_acum[idx])
+    xi_actual = valores_unicos[idx]
+
+    if fi_actual > pos or idx == len(valores_unicos) - 1:
+        valor = float(xi_actual)
+        explicacion = (
+            f"Posición = {pos:.2f}. La primera frecuencia acumulada $F_i \\ge {pos:.2f}$ es "
+            f"$F_{{{idx+1}}} = {fi_actual}$ (estrictamente mayor), por lo tanto el valor es directamente "
+            f"$x_{{{idx+1}}} = \\mathbf{{{valor:.4g}}}$."
+        )
+    else:
+        # Caso exacto Fi == pos: se promedia x_i con x_{i+1}
+        xi_siguiente = valores_unicos[idx + 1]
+        valor = float((xi_actual + xi_siguiente) / 2.0)
+        explicacion = (
+            f"Posición = {pos:.2f}. Coincide exactamente con $F_{{{idx+1}}} = {fi_actual}$, "
+            f"por lo tanto se promedian $x_{{{idx+1}}} = {xi_actual:.4g}$ y $x_{{{idx+2}}} = {xi_siguiente:.4g}$: "
+            f"$\\frac{{{xi_actual:.4g} + {xi_siguiente:.4g}}}{{2}} = \\mathbf{{{valor:.4g}}}$."
+        )
+    return valor, pos, explicacion
+
+
+def calcular_cuantil_intervalos(
+    bordes: np.ndarray,
+    frecuencias: np.ndarray,
+    fraccion: float
+) -> float:
+    """Interpola un cuantil agrupado suponiendo distribución uniforme en la clase."""
+    acumuladas = np.cumsum(frecuencias)
+    posicion = fraccion * float(np.sum(frecuencias))
+    indice = min(int(np.searchsorted(acumuladas, posicion, side="left")), len(frecuencias) - 1)
+    anterior = acumuladas[indice - 1] if indice > 0 else 0.0
+    frecuencia_clase = frecuencias[indice]
+    if frecuencia_clase == 0:
+        return float((bordes[indice] + bordes[indice + 1]) / 2)
+    amplitud = bordes[indice + 1] - bordes[indice]
+    return float(bordes[indice] + ((posicion - anterior) / frecuencia_clase) * amplitud)
+
+
+def calcular_estadisticos_intervalos(bordes: np.ndarray, frecuencias: np.ndarray) -> dict:
+    """Calcula medidas aproximadas desde marcas de clase e interpolación."""
+    frecuencias = np.asarray(frecuencias, dtype=float)
+    bordes = np.asarray(bordes, dtype=float)
+    n = int(frecuencias.sum())
+    if n == 0 or len(bordes) != len(frecuencias) + 1:
+        return {}
+
+    marcas = (bordes[:-1] + bordes[1:]) / 2
+    media = float(np.sum(marcas * frecuencias) / n)
+    desv_media = float(np.sum(frecuencias * np.abs(marcas - media)) / n)
+    varianza = (
+        float(np.sum(frecuencias * (marcas - media) ** 2) / (n - 1))
+        if n > 1 else 0.0
+    )
+    desviacion = math.sqrt(varianza)
+    varianza_poblacional = float(np.sum(frecuencias * (marcas - media) ** 2) / n)
+    momento3 = float(np.sum(frecuencias * (marcas - media) ** 3) / n)
+    momento4 = float(np.sum(frecuencias * (marcas - media) ** 4) / n)
+    asimetria = momento3 / varianza_poblacional ** 1.5 if varianza_poblacional else np.nan
+    curtosis = momento4 / varianza_poblacional ** 2 - 3 if varianza_poblacional else np.nan
+
+    indice_moda = int(np.argmax(frecuencias))
+    f_modal = frecuencias[indice_moda]
+    f_anterior = frecuencias[indice_moda - 1] if indice_moda > 0 else 0.0
+    f_siguiente = frecuencias[indice_moda + 1] if indice_moda + 1 < len(frecuencias) else 0.0
+    delta = (f_modal - f_anterior) + (f_modal - f_siguiente)
+    moda = (
+        float(bordes[indice_moda] + ((f_modal - f_anterior) / delta) *
+              (bordes[indice_moda + 1] - bordes[indice_moda]))
+        if delta > 0 else float(marcas[indice_moda])
+    )
+
+    q1 = calcular_cuantil_intervalos(bordes, frecuencias, 0.25)
+    mediana = calcular_cuantil_intervalos(bordes, frecuencias, 0.50)
+    q3 = calcular_cuantil_intervalos(bordes, frecuencias, 0.75)
+    desv = desviacion
+    return {
+        "Media estimada": media,
+        "Mediana estimada": mediana,
+        "Moda estimada": moda,
+        "Desviación media estimada": desv_media,
+        "Varianza estimada (muestral)": varianza,
+        "Desviación estándar estimada": desv,
+        "Error estándar estimado": desv / math.sqrt(n),
+        "Coeficiente de variación (%)": desv / abs(media) * 100 if media else np.nan,
+        "Q1 estimado": q1,
+        "Q3 estimado": q3,
+        "IQR estimado": q3 - q1,
+        "Asimetría estimada": asimetria,
+        "Curtosis estimada (exceso)": curtosis,
+        "Rango observado": float(bordes[-1] - bordes[0])
+    }
+
+
+def _vista_teoria():
+    st.header("Fundamento Teórico y Fórmulas de la Estadística Descriptiva")
+    st.markdown(
+        "La **estadística descriptiva** organiza, sintetiza y presenta los datos recolectados según su estructura: "
+        "**(A) Datos Simples (sin tabular)**, **(B) Datos Agrupados Puntualmente (tablas discretas sin intervalos)** "
+        "y **(C) Datos Agrupados en Intervalos de Clase (variables continuas)**."
+    )
+
+    st.subheader("0. Tipos de datos, variables y niveles de medición")
+    st.markdown(
+        "Antes de calcular una medida o elegir un gráfico, identifique **qué representa cada columna**. "
+        "El tipo de variable determina qué operaciones e interpretaciones son válidas; que una categoría "
+        "esté codificada con números no la convierte automáticamente en una cantidad."
+    )
+    tipo_num, tipo_cat = st.columns(2)
+    with tipo_num:
+        st.markdown("""
+        **Variables cuantitativas (numéricas)** expresan cantidades y permiten operaciones aritméticas.
+
+        - **Discretas:** toman valores separados, normalmente conteos enteros. Ejemplos: número de hijos por familia; cantidad de respuestas correctas en una prueba.
+        - **Continuas:** pueden tomar cualquier valor dentro de un intervalo, según la precisión de medición. Ejemplos: tiempo de espera en minutos y segundos; estatura en centímetros.
+
+        Una medición continua puede registrarse redondeada (por ejemplo, estatura en centímetros enteros) sin dejar de representar un fenómeno continuo.
+        """)
+    with tipo_cat:
+        st.markdown("""
+        **Variables cualitativas (categóricas)** describen grupos o atributos. Sus códigos numéricos son etiquetas, no cantidades.
+
+        - **Nominales:** categorías sin orden. Ejemplos: tipo de institución (pública/privada); grupo sanguíneo (A/B/AB/O).
+        - **Ordinales:** categorías con orden, pero sin distancias numéricas necesariamente iguales. Ejemplos: nivel de satisfacción (bajo/medio/alto); nivel educativo (primaria/secundaria/universitaria).
+        """)
+
+    st.markdown("#### Niveles de medición y qué resumen es apropiado")
+    niveles = pd.DataFrame([
+        {
+            "Nivel": "Nominal",
+            "Qué significa": "Categorías distintas, sin jerarquía.",
+            "Ejemplos": "Carrera universitaria; tipo de sangre.",
+            "Resúmenes y gráficos": "Frecuencias, porcentajes y moda; barras o sectores."
+        },
+        {
+            "Nivel": "Ordinal",
+            "Qué significa": "Categorías ordenables, sin asumir distancias iguales.",
+            "Ejemplos": "Satisfacción baja/media/alta; nivel educativo.",
+            "Resúmenes y gráficos": "Frecuencias acumuladas, mediana o moda; barras ordenadas."
+        },
+        {
+            "Nivel": "Intervalo",
+            "Qué significa": "Diferencias comparables, pero el cero no representa ausencia.",
+            "Ejemplos": "Temperatura en °C; año del calendario.",
+            "Resúmenes y gráficos": "Diferencias, media y desviación; no interpretar razones como 'el doble'."
+        },
+        {
+            "Nivel": "Razón",
+            "Qué significa": "Diferencias comparables y cero absoluto.",
+            "Ejemplos": "Edad; peso o tiempo transcurrido.",
+            "Resúmenes y gráficos": "Todas las operaciones aritméticas; media, mediana, dispersión y razones."
+        }
+    ])
+    st.dataframe(niveles, use_container_width=True, hide_index=True)
+    st.info(
+        "Una variable con códigos 1 = primaria, 2 = secundaria y 3 = universitaria sigue siendo **ordinal**: "
+        "no es válido afirmar que el nivel 2 representa el doble del nivel 1. Para variables ordinales, "
+        "respete el orden de las categorías y evite interpretar diferencias entre códigos."
+    )
+    st.markdown("""
+    **Regla práctica para elegir un resumen:** en variables nominales describa composición con conteos y porcentajes; 
+    en ordinales use además el orden y, cuando tenga sentido, la mediana; en cuantitativas describa centro y 
+    variabilidad. Para datos cuantitativos, conserve las observaciones originales si necesita resultados exactos; 
+    agrupar en intervalos facilita la lectura, pero las medidas calculadas con marcas de clase son aproximaciones.
+    """)
+
+    # ==========================================================================
+    # SECCIÓN 1: MEDIDAS DE TENDENCIA CENTRAL
+    # ==========================================================================
+    st.subheader("1. Medidas de Tendencia Central (El centro de la distribución)")
+    col_a, col_b, col_c = st.columns(3)
+
+    with col_a:
+        st.markdown("#### A. Datos Simples (No Agrupados)")
+        st.markdown(r"""
+        * **Media aritmética ($\bar{x}$):** Centro de gravedad; sensible a valores atípicos:
+          $$\bar{x} = \frac{\sum_{i=1}^{n} x_i}{n}$$
+        * **Mediana ($Me$):** Dato central con los valores ordenados:
+          * **Si $n$ es impar:**
+            $$Me = x_{\left(\frac{n+1}{2}\right)}$$
+          * **Si $n$ es par:**
+            $$Me = \frac{x_{\left(\frac{n}{2}\right)} + x_{\left(\frac{n}{2} + 1\right)}}{2}$$
+        * **Moda ($Mo$):** Valor con mayor frecuencia:
+          * **Amodal:** sin repeticiones.
+          * **Unimodal:** 1 moda.
+          * **Bimodal:** 2 modas empatadas.
+          * **Multimodal:** 3 o más modas.
+        """)
+
+    with col_b:
+        st.markdown("#### B. Tabla Discreta (Sin Intervalos)")
+        st.markdown(r"""
+        Cuando una variable discreta toma $m$ valores distintos $x_1, x_2, \dots, x_m$ con frecuencias $f_i$ y acumulada $F_i$:
+        * **Media ponderada ($\bar{x}$):**
+          $$\bar{x} = \frac{\sum_{i=1}^{m} f_i \cdot x_i}{n}$$
+        * **Mediana ($Me$) por acumulada $F_i$:**
+          Se calcula $Pos = \frac{n}{2}$ y se busca en $F_i$:
+          * Si $F_i > \frac{n}{2}$ por primera vez:
+            $$Me = x_i$$
+          * Si $F_i = \frac{n}{2}$ exactamente:
+            $$Me = \frac{x_i + x_{i+1}}{2}$$
+        * **Moda ($Mo$):** El valor $x_i$ que posee la mayor frecuencia absoluta $f_i$.
+        """)
+
+    with col_c:
+        st.markdown("#### C. Tabla Agrupada en Intervalos")
+        st.markdown(r"""
+        Para variables continuas organizadas en $k$ intervalos $[L_i, L_s)$ con marca $X_i = \frac{L_i + L_s}{2}$ y amplitud $A$:
+        * **Media agrupada ($\bar{x}$):**
+          $$\bar{x} = \frac{\sum_{i=1}^{k} f_i \cdot X_i}{n}$$
+        * **Mediana interpolada ($Me$):** En la clase donde $F_i \ge \frac{n}{2}$:
+          $$Me = L_i + \left( \frac{\frac{n}{2} - F_{i-1}}{f_i} \right) \cdot A$$
+        * **Moda de Czuber ($Mo$):** En la clase con máxima frecuencia $f_i$:
+          $$Mo = L_i + \left( \frac{f_i - f_{i-1}}{(f_i - f_{i-1}) + (f_i - f_{i+1})} \right) \cdot A$$
+        """)
+
+    st.divider()
+
+    # ==========================================================================
+    # SECCIÓN 2: MEDIDAS DE POSICIÓN (CUANTILES)
+    # ==========================================================================
+    st.subheader("2. Medidas de Posición (Cuartiles $Q_k$, Deciles $D_k$ y Percentiles $P_k$)")
+    st.markdown(r"""
+    Dividen los datos ordenados en partes iguales: **Cuartiles** en $4$ partes ($25\%$ c/u), **Deciles** en $10$ partes ($10\%$ c/u) y **Percentiles** en $100$ partes ($1\%$ c/u).
+    """)
+
+    p1, p2, p3 = st.columns(3)
+    with p1:
+        st.info(r"""
+        **A. En Datos Simples:**
+        1. Ordenar los $n$ datos.
+        2. Hallar la posición $L$:
+           $$L_{Q_k} = \frac{k(n+1)}{4}$$
+           $$L_{D_k} = \frac{k(n+1)}{10}$$
+           $$L_{P_k} = \frac{k(n+1)}{100}$$
+        3. Si $L = E + d$ (entero + decimal):
+           $$\text{Cuantil} = x_{(E)} + d\left(x_{(E+1)} - x_{(E)}\right)$$
+        """)
+    with p2:
+        st.info(r"""
+        **B. En Tabla Discreta (Sin Intervalos):**
+        1. Calcular la posición objetivo:
+           $$Pos = \frac{k \cdot n}{4} \;\text{ ó }\; \frac{k \cdot n}{10} \;\text{ ó }\; \frac{k \cdot n}{100}$$
+        2. Buscar la primera $F_i \ge Pos$:
+           * Si $F_i > Pos \implies \text{Cuantil} = x_i$
+           * Si $F_i = Pos \implies \text{Cuantil} = \frac{x_i + x_{i+1}}{2}$
+        """)
+    with p3:
+        st.info(r"""
+        **C. En Tabla con Intervalos:**
+        1. Ubicar el intervalo donde $F_i \ge Pos$:
+           $$Q_k = L_i + \left( \frac{\frac{k \cdot n}{4} - F_{i-1}}{f_i} \right) \cdot A$$
+           $$D_k = L_i + \left( \frac{\frac{k \cdot n}{10} - F_{i-1}}{f_i} \right) \cdot A$$
+           $$P_k = L_i + \left( \frac{\frac{k \cdot n}{100} - F_{i-1}}{f_i} \right) \cdot A$$
+        """)
+
+    st.divider()
+
+    # ==========================================================================
+    # SECCIÓN 3: MEDIDAS DE DISPERSIÓN O VARIABILIDAD
+    # ==========================================================================
+    st.subheader("3. Medidas de Dispersión (Variabilidad respecto al centro)")
+    col_d1, col_d2 = st.columns(2)
+
+    with col_d1:
+        st.markdown(r"""
+        * **Rango ($R$):** $R = X_{\max} - X_{\min}$
+        * **Rango Intercuartílico ($IQR$):** $IQR = Q_3 - Q_1$ (dispersión del $50\%$ central; *outliers* fuera de $[Q_1 - 1,5\cdot IQR,\; Q_3 + 1,5\cdot IQR]$).
+        * **Desviación Media ($DM$):** Promedio de desviaciones absolutas respecto a $\bar{x}$:
+          * **Simple:** $DM = \frac{\sum_{i=1}^{n} |x_i - \bar{x}|}{n}$
+          * **Tabulada (discreta o intervalos):** $DM = \frac{\sum f_i \cdot |x_i - \bar{x}|}{n}$
+        """)
+
+    with col_d2:
+        st.markdown(r"""
+        * **Varianza muestral ($s^2$):**
+          * **Simple:** $s^2 = \frac{\sum_{i=1}^{n} (x_i - \bar{x})^2}{n - 1}$
+          * **Tabulada (discreta o intervalos):** $s^2 = \frac{\sum f_i \cdot (x_i - \bar{x})^2}{n - 1}$
+        * **Desviación Estándar ($s$):** $s = \sqrt{s^2}$ (en las mismas unidades de la variable).
+        * **Coeficiente de Variación ($CV$):** $CV = \left(\frac{s}{|\bar{x}|}\right) \times 100\%$
+        """)
+
+    st.divider()
+
+    # ==========================================================================
+    # SECCIÓN 4: CONSTRUCCIÓN DE INTERVALOS (REGLA DE STURGES)
+    # ==========================================================================
+    st.subheader("4. Construcción de Intervalos de Clase para Variables Continuas (Sturges)")
+    f1, f2, f3 = st.columns(3)
+    f1.info(r"**Paso A: Rango ($R$)**" + "\n" + r"$$R = X_{\max} - X_{\min}$$")
+    f2.info(r"**Paso B: Intervalos ($k$ - Sturges)**" + "\n" + r"$$k = 1 + 3,322 \cdot \log_{10}(n)$$")
+    f3.info(r"**Paso C: Amplitud de clase ($A$)**" + "\n" + r"$$A = \frac{R}{k}$$")
+
+
+def _vista_ejemplo():
+    st.header("Ejemplos Resueltos Paso a Paso (Pizarra Docente)")
+
+    tipo_ejemplo = st.radio(
+        "Seleccione el caso didáctico que desea proyectar en clase:",
+        [
+            "Caso 1: Datos Simples con n IMPAR (n = 9)",
+            "Caso 2: Datos Simples con n PAR (n = 10)",
+            "Caso 3: Tabla Discreta sin Intervalos (n = 20 familias)",
+            "Caso 4: Tabla Agrupada en Intervalos (n = 20 pacientes)",
+            "Caso 5: Variable Categórica (nominal y ordinal)"
+        ],
+        horizontal=True
+    )
+
+    # ==========================================================================
+    # CASO 1: DATOS SIMPLES CON n IMPAR
+    # ==========================================================================
+    if tipo_ejemplo == "Caso 1: Datos Simples con n IMPAR (n = 9)":
+        st.subheader("Caso 1: Calificaciones de 9 estudiantes (n = 9, número impar)")
+        st.markdown(r"""
+        **Datos ordenados ($n = 9$):**
+        $$x_{(1)}=2.8,\; x_{(2)}=3.0,\; x_{(3)}=3.5,\; x_{(4)}=3.5,\; \mathbf{x_{(5)}=3.5},\; x_{(6)}=4.0,\; x_{(7)}=4.2,\; x_{(8)}=4.5,\; x_{(9)}=4.8$$
+        """)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown(r"""
+            * **Media:** $\bar{x} = \frac{33.8}{9} = \mathbf{3.7556}$
+            * **Mediana ($n=9$ impar):** Posición $\frac{9+1}{2} = 5 \implies Me = x_{(5)} = \mathbf{3.50}$
+            * **Moda:** $Mo = \mathbf{3.50}$ (se repite 3 veces $\rightarrow$ **Unimodal**).
+            """)
+        with c2:
+            st.markdown(r"""
+            * **Cuartiles:** $Q_1 = \mathbf{3.25}$, $Q_3 = \mathbf{4.35} \implies IQR = \mathbf{1.10}$
+            * **Desviación Media ($DM$):** $\mathbf{0.5457}$
+            * **Varianza ($s^2$):** $\mathbf{0.4578}$ | **Desv. Estándar ($s$):** $\mathbf{0.6766}$ | **$CV$:** $\mathbf{18.02\%}$
+            """)
+
+    # ==========================================================================
+    # CASO 2: DATOS SIMPLES CON n PAR
+    # ==========================================================================
+    elif tipo_ejemplo == "Caso 2: Datos Simples con n PAR (n = 10)":
+        st.subheader("Caso 2: Tiempos de respuesta en segundos (n = 10, número par)")
+        st.markdown(r"""
+        **Datos ordenados ($n = 10$):**
+        $$x_{(1)}=10,\; x_{(2)}=12,\; x_{(3)}=12,\; x_{(4)}=15,\; \mathbf{x_{(5)}=18,\; x_{(6)}=20},\; x_{(7)}=22,\; x_{(8)}=25,\; x_{(9)}=25,\; x_{(10)}=31$$
+        """)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown(r"""
+            * **Media:** $\bar{x} = \frac{190}{10} = \mathbf{19.0\text{ seg}}$
+            * **Mediana ($n=10$ par):** Posiciones $\frac{10}{2}=5$ y $6 \implies Me = \frac{18 + 20}{2} = \mathbf{19.0\text{ seg}}$
+            * **Moda:** $Mo = \mathbf{12\text{ y }25}$ (**Bimodal**).
+            """)
+        with c2:
+            st.markdown(r"""
+            * **Cuartiles y Percentil 80:** $Q_1 = \mathbf{12.0}$, $Q_3 = \mathbf{25.0}$, $IQR = \mathbf{13.0}$, $P_{80} = \mathbf{25.0}$
+            * **Desviación Media ($DM$):** $\mathbf{5.40\text{ seg}}$
+            * **Varianza ($s^2$):** $\mathbf{46.4444}$ | **Desv. Estándar ($s$):** $\mathbf{6.8150\text{ seg}}$ | **$CV$:** $\mathbf{35.87\%}$
+            """)
+
+    # ==========================================================================
+    # CASO 3: TABLA DISCRETA SIN INTERVALOS
+    # ==========================================================================
+    elif tipo_ejemplo == "Caso 3: Tabla Discreta sin Intervalos (n = 20 familias)":
+        st.subheader("Caso 3: Número de hijos por familia en una encuesta (n = 20, variable discreta)")
+        st.markdown("Cuando una variable discreta toma pocos valores distintos (`0, 1, 2, 3, 4`), se agrupa en una **tabla de frecuencias puntuales sin intervalos**:")
+
+        xi_ej = np.array([0, 1, 2, 3, 4])
+        fi_ej = np.array([3, 5, 7, 3, 2])
+        Fi_ej = np.cumsum(fi_ej)
+        hi_ej = fi_ej / 20
+        Hi_ej = np.cumsum(hi_ej)
+
+        c1, c2 = st.columns([1.15, 1])
+        with c1:
+            df_disc_ej = pd.DataFrame({
+                "Hijos (xi)": xi_ej,
+                "Frec. Abs (fi)": fi_ej,
+                "Frec. Acum (Fi)": Fi_ej,
+                "Frec. Rel (hi)": hi_ej,
+                "Acum. Rel (Hi)": Hi_ej,
+                "fi · xi": fi_ej * xi_ej
+            })
+            st.dataframe(df_disc_ej, use_container_width=True, hide_index=True)
+
+            st.markdown(r"""
+            **Cálculo paso a paso usando la tabla:**
+            1. **Media ponderada ($\bar{x}$):**
+               $$\bar{x} = \frac{0(3) + 1(5) + 2(7) + 3(3) + 4(2)}{20} = \frac{36}{20} = \mathbf{1.80\text{ hijos}}$$
+            2. **Moda ($Mo$):** La mayor frecuencia es $f_3 = 7$, que corresponde a $x_3 = \mathbf{2\text{ hijos}}$ (**Unimodal**).
+            3. **Mediana ($Me$):** $Pos = \frac{20}{2} = 10$. En la columna $F_i$, la primera frecuencia acumulada $\ge 10$ es $F_3 = 15$ (estrictamente mayor que $10$) $\implies Me = x_3 = \mathbf{2\text{ hijos}}$.
+            4. **Cuartil 1 ($Q_1$):** $Pos = \frac{1 \cdot 20}{4} = 5$. Como $F_2 = 8 > 5 \implies Q_1 = x_2 = \mathbf{1\text{ hijo}}$.
+            5. **Cuartil 3 ($Q_3$):** $Pos = \frac{3 \cdot 20}{4} = 15$. Como $F_3 = 15$ **coincide exactamente** con $15$, se promedian $x_3 = 2$ y $x_4 = 3$:
+               $$Q_3 = \frac{2 + 3}{2} = \mathbf{2.50\text{ hijos}} \implies IQR = 2.50 - 1.0 = \mathbf{1.50}$$
+            6. **Decil 8 ($D_8$) y Percentil 90 ($P_{90}$):**
+               * $D_8$: $Pos = \frac{8 \cdot 20}{10} = 16$. Como $F_4 = 18 > 16 \implies D_8 = x_4 = \mathbf{3\text{ hijos}}$.
+               * $P_{90}$: $Pos = \frac{90 \cdot 20}{100} = 18$. Como $F_4 = 18$ (exacto) $\implies P_{90} = \frac{3 + 4}{2} = \mathbf{3.50\text{ hijos}}$.
+            """)
+
+        with c2:
+            fig_d, ax_d = plt.subplots(figsize=(6, 4.2))
+            ax_d.bar(xi_ej, fi_ej, width=0.5, color='#2b5c8f', edgecolor='black', alpha=0.85)
+            ax_d.axvline(1.80, color='red', linestyle='--', linewidth=1.8, label='Media (1.80)')
+            ax_d.axvline(2.00, color='green', linestyle='-', linewidth=1.8, label='Mediana y Moda (2.00)')
+            ax_d.set_xticks(xi_ej)
+            ax_d.set_title("Diagrama de Barras - Variable Discreta")
+            ax_d.set_xlabel("Número de hijos (xi)")
+            ax_d.set_ylabel("Frecuencia Absoluta (fi)")
+            ax_d.legend()
+            ax_d.grid(True, linestyle='--', alpha=0.3)
+            st.pyplot(fig_d)
+
+    # ==========================================================================
+    # CASO 4: TABLA AGRUPADA EN INTERVALOS
+    # ==========================================================================
+    elif tipo_ejemplo == "Caso 4: Tabla Agrupada en Intervalos (n = 20 pacientes)":
+        st.subheader("Caso 4: Datos Agrupados en Intervalos — Tiempos de espera en urgencias (n = 20)")
+        datos_ej = pd.Series([12, 15, 16, 18, 19, 20, 21, 22, 22, 24, 25, 26, 28, 30, 31, 33, 35, 38, 42, 52])
+        bins_ej = [12, 20, 28, 36, 44, 52]
+        conteos_ej, _ = np.histogram(datos_ej, bins=bins_ej)
+
+        col1, col2 = st.columns([1.15, 1])
+        with col1:
+            tabla_ej = pd.DataFrame({
+                "Intervalo": ["[12, 20)", "[20, 28)", "[28, 36)", "[36, 44)", "[44, 52]"],
+                "Marca (Xi)": [16, 24, 32, 40, 48],
+                "fi": conteos_ej,
+                "Fi": np.cumsum(conteos_ej),
+                "fi · Xi": conteos_ej * np.array([16, 24, 32, 40, 48])
+            })
+            st.dataframe(tabla_ej, use_container_width=True, hide_index=True)
+
+            st.markdown(r"""
+            * **Media agrupada:** $\bar{x} = \frac{536}{20} = \mathbf{26.80\text{ min}}$
+            * **Mediana agrupada ($\frac{n}{2} = 10 \rightarrow [20, 28)$):**
+              $$Me = 20 + \left(\frac{10 - 5}{7}\right) \cdot 8 = \mathbf{25.71\text{ min}}$$
+            * **Cuartil 3 ($Pos = 15 \rightarrow [28, 36)$):**
+              $$Q_3 = 28 + \left(\frac{15 - 12}{5}\right) \cdot 8 = \mathbf{32.80\text{ min}}$$
+            * **Moda agrupada ($[20, 28)$):**
+              $$Mo = 20 + \left(\frac{7 - 5}{(7 - 5) + (7 - 5)}\right) \cdot 8 = \mathbf{24.00\text{ min}}$$
+            """)
+            st.info(
+                "Al conservar los 20 tiempos originales, la media exacta es **26,45 min**. "
+                "La media agrupada es **26,80 min** porque aproxima cada observación mediante "
+                "la marca de su intervalo; agrupar facilita resumir, pero pierde precisión."
+            )
+
+        with col2:
+            fig_ej, ax_ej = plt.subplots(figsize=(6, 4.2))
+            ax_ej.hist(datos_ej, bins=bins_ej, edgecolor='black', color='#4c78a8', alpha=0.8)
+            ax_ej.axvline(26.80, color='red', linestyle='--', linewidth=1.8, label='Media agrupada (26.80)')
+            ax_ej.axvline(25.71, color='green', linestyle='-', linewidth=1.8, label='Mediana agrupada (25.71)')
+            ax_ej.axvline(24.00, color='orange', linestyle=':', linewidth=2, label='Moda agrupada (24.00)')
+            ax_ej.set_title("Histograma del Caso 4 (Datos Agrupados)")
+            ax_ej.set_xlabel("Tiempo de espera (min)")
+            ax_ej.set_ylabel("Frecuencia (fi)")
+            ax_ej.legend()
+            ax_ej.grid(True, linestyle='--', alpha=0.3)
+            st.pyplot(fig_ej)
+
+    else:
+        st.subheader("Caso 5: Describir variables categóricas sin tratarlas como números")
+        st.markdown("""
+        Una encuesta a **20 estudiantes** registra su modalidad de estudio y su satisfacción.
+        La modalidad es **nominal** (no hay un orden natural); la satisfacción es **ordinal**
+        (las categorías sí tienen orden). Los códigos de la tabla son únicamente etiquetas.
+        """)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Modalidad de estudio (nominal)**")
+            modalidad = pd.Series(
+                ["Presencial"] * 9 + ["Virtual"] * 7 + ["Híbrida"] * 4,
+                name="Modalidad"
+            )
+            freq_modalidad = modalidad.value_counts().reindex(
+                ["Presencial", "Virtual", "Híbrida"], fill_value=0
+            )
+            tabla_modalidad = pd.DataFrame({
+                "Categoría": freq_modalidad.index,
+                "Frecuencia (fi)": freq_modalidad.values,
+                "Porcentaje (%)": (freq_modalidad.values / len(modalidad) * 100).round(1)
+            })
+            st.dataframe(tabla_modalidad, use_container_width=True, hide_index=True)
+            st.markdown("""
+            **Interpretación:** la categoría modal es **Presencial**, con 9 de 20 estudiantes (45 %).
+            No tiene sentido calcular una media de las categorías ni ordenar Presencial, Virtual e Híbrida
+            por magnitud: son etiquetas sin jerarquía.
+            """)
+        with c2:
+            st.markdown("**Satisfacción (ordinal)**")
+            satisfaccion = pd.Series(
+                ["Baja"] * 3 + ["Media"] * 8 + ["Alta"] * 9,
+                name="Satisfacción"
+            )
+            orden = ["Baja", "Media", "Alta"]
+            freq_satisfaccion = satisfaccion.value_counts().reindex(orden, fill_value=0)
+            tabla_satisfaccion = pd.DataFrame({
+                "Categoría ordenada": orden,
+                "Frecuencia (fi)": freq_satisfaccion.values,
+                "Frecuencia acumulada (Fi)": freq_satisfaccion.values.cumsum(),
+                "Porcentaje (%)": (freq_satisfaccion.values / len(satisfaccion) * 100).round(1)
+            })
+            st.dataframe(tabla_satisfaccion, use_container_width=True, hide_index=True)
+            st.markdown("""
+            **Interpretación:** la categoría modal es **Alta** (45 %). La mediana ordinal es **Media**,
+            porque las observaciones centrales (posiciones 10 y 11) pertenecen a esa categoría.
+            No se promedian códigos para asignar una satisfacción media.
+            """)
+
+def _vista_practica(df: pd.DataFrame):
+    cols_num = df.select_dtypes(include=[np.number]).columns.tolist()
+    cols_cat = df.select_dtypes(include=["object", "category", "bool", "string"]).columns.tolist()
+    cols_cat_disponibles = cols_cat + [
+        c for c in cols_num
+        if df[c].nunique(dropna=True) <= 8 and c not in cols_cat
+    ]
+
+    sub1, sub2, sub3 = st.tabs([
+        "📊 Medidas Resumen (Global o por Grupos)",
+        "📋 Tablas de Frecuencias (Categóricas y Numéricas)",
+        "📈 Gráficos Simples y Comparativos"
+    ])
+
+    # --- SUBPESTAÑA 1: MEDIDAS RESUMEN ---
+    with sub1:
+        if not cols_num:
+            st.warning("La tabla actual no contiene variables numéricas.")
+        else:
+            modo = st.radio(
+                "Alcance del resumen descriptivo:",
+                ["Todas las variables numéricas", "Comparar grupos (Variable numérica agrupada por categoría)"],
+                horizontal=True
+            )
+            if modo == "Todas las variables numéricas":
+                resumen = {c: calcular_estadisticos_completos(df[c]) for c in cols_num}
+                st.dataframe(pd.DataFrame(resumen).astype(str), use_container_width=True)
+                registrar_resultado_analisis(
+                    "m1_desc",
+                    "Resumen descriptivo de variables numéricas",
+                    {
+                        columna: ", ".join(
+                            f"{medida}: {valor}" for medida, valor in medidas.items()
+                        )
+                        for columna, medidas in resumen.items()
+                    },
+                    "Las medidas resumen centro, posición y variabilidad; interprételas junto con los gráficos y el contexto."
+                )
+            else:
+                if not cols_cat_disponibles:
+                    st.info("No hay variables categóricas disponibles para agrupar.")
+                else:
+                    c1, c2 = st.columns(2)
+                    vy = c1.selectbox("Variable numérica:", cols_num, key="m1_vy")
+                    vg = c2.selectbox(
+                        "Agrupar por:",
+                        cols_cat_disponibles,
+                        help="Incluye columnas numéricas con pocos valores; confirme que sus códigos representan categorías.",
+                        key="m1_vg"
+                    )
+                    grupos_res = {str(k): calcular_estadisticos_completos(sub[vy]) for k, sub in df.groupby(vg, dropna=False)}
+                    st.dataframe(pd.DataFrame(grupos_res), use_container_width=True)
+                    registrar_resultado_analisis(
+                        "m1_desc",
+                        f"Resumen de {vy} por {vg}",
+                        {
+                            grupo: ", ".join(
+                                f"{medida}: {valor}" for medida, valor in medidas.items()
+                            )
+                            for grupo, medidas in grupos_res.items()
+                        },
+                        "Compare centro y dispersión entre grupos sin asumir que una diferencia descriptiva demuestra causalidad."
+                    )
+
+    # --- SUBPESTAÑA 2: TABLAS DE FRECUENCIAS (DISCRETA VS. INTERVALOS) ---
+    with sub2:
+        if cols_cat_disponibles:
+            st.subheader("Tabla de frecuencias para variables categóricas")
+            var_cat_freq = st.selectbox(
+                "Seleccione una variable categórica:",
+                cols_cat_disponibles,
+                help="Las columnas numéricas con pocos valores se incluyen como posibles códigos categóricos; compruebe su significado.",
+                key="m1_cat_freq"
+            )
+            conteo_cat = df[var_cat_freq].astype("object").fillna("Sin dato").value_counts(dropna=False)
+            tabla_cat = pd.DataFrame({
+                "Categoría": conteo_cat.index.astype(str),
+                "Frecuencia absoluta (fi)": conteo_cat.values,
+                "Frecuencia relativa (hi)": (conteo_cat.values / len(df)).round(4),
+                "Porcentaje (%)": (conteo_cat.values / len(df) * 100).round(2)
+            })
+            st.dataframe(tabla_cat, use_container_width=True, hide_index=True)
+            registrar_resultado_analisis(
+                "m1_desc",
+                f"Frecuencias de {var_cat_freq}",
+                {
+                    str(fila["Categoría"]): f"{fila['Frecuencia absoluta (fi)']} ({fila['Porcentaje (%)']}%)"
+                    for _, fila in tabla_cat.iterrows()
+                },
+                "La categoría con mayor frecuencia es la moda. No calcule medias sobre códigos nominales."
+            )
+            st.caption(
+                "No se presenta frecuencia acumulada porque esta variable se trata como nominal. "
+                "Si las categorías tienen orden, establezca ese orden antes de interpretar cuantiles."
+            )
+
+        if not cols_num:
+            if not cols_cat_disponibles:
+                st.warning("La tabla no contiene variables numéricas ni categóricas.")
+            else:
+                st.info("Este conjunto contiene variables categóricas; se muestra su tabla de frecuencias.")
+        else:
+            c_var, c_tipo = st.columns([1, 1.5])
+            v_freq = c_var.selectbox("Variable numérica a tabular:", cols_num, key="m1_vfreq")
+            serie = df[v_freq].dropna()
+            n = len(serie)
+            n_unicos = serie.nunique()
+
+            sugerencia_idx = 0 if n_unicos <= 15 else 1
+            tipo_tabla = c_tipo.radio(
+                f"Modo de agrupación ({n_unicos} valores distintos detectados):",
+                [
+                    "Tabla Discreta (Valores puntuales xi sin intervalos)",
+                    "Tabla Continua (Intervalos de clase - Regla de Sturges)"
+                ],
+                index=sugerencia_idx,
+                horizontal=True
+            )
+
+            if n >= 2:
+                # --------------------------------------------------------------
+                # MODO A: TABLA DISCRETA SIN INTERVALOS + CALCULADORA DE CUANTILES
+                # --------------------------------------------------------------
+                if tipo_tabla == "Tabla Discreta (Valores puntuales xi sin intervalos)":
+                    conteos_serie = serie.value_counts().sort_index()
+                    valores_u = conteos_serie.index.to_numpy()
+                    fi_arr = conteos_serie.values
+                    Fi_arr = np.cumsum(fi_arr)
+                    hi_arr = fi_arr / n
+                    Hi_arr = np.cumsum(hi_arr)
+
+                    df_disc = pd.DataFrame({
+                        "Valor (xi)": valores_u,
+                        "Frec. Absoluta (fi)": fi_arr,
+                        "Frec. Acumulada (Fi)": Fi_arr,
+                        "Frec. Relativa (hi)": np.round(hi_arr, 4),
+                        "Frec. Rel. Acum. (Hi)": np.round(Hi_arr, 4),
+                        "Porcentaje (%)": np.round(hi_arr * 100, 2),
+                        "fi · xi": np.round(fi_arr * valores_u, 4)
+                    })
+
+                    col_t, col_g = st.columns([1.2, 1])
+                    with col_t:
+                        st.dataframe(df_disc, use_container_width=True, hide_index=True)
+
+                        # Indicadores calculados desde la tabla discreta
+                        media_tab = float(np.sum(fi_arr * valores_u) / n)
+                        mediana_tab, _, exp_med = calcular_cuantil_tabla_discreta(valores_u, Fi_arr, n, 0.5)
+                        max_fi = int(np.max(fi_arr))
+                        modas_tab = valores_u[fi_arr == max_fi]
+                        moda_tab_str = ", ".join([f"{m:.4g}" for m in modas_tab[:4]])
+                        dm_tab = float(np.sum(fi_arr * np.abs(valores_u - media_tab)) / n)
+                        var_tab = float(np.sum(fi_arr * (valores_u - media_tab) ** 2) / (n - 1))
+
+                        m1, m2, m3, m4 = st.columns(4)
+                        m1.metric("Media (x̄)", f"{media_tab:.4g}")
+                        m2.metric("Mediana (Me)", f"{mediana_tab:.4g}")
+                        m3.metric("Moda (Mo)", moda_tab_str)
+                        m4.metric("Desv. Estándar (s)", f"{math.sqrt(var_tab):.4g}")
+                        q1_tab, _, _ = calcular_cuantil_tabla_discreta(valores_u, Fi_arr, n, 0.25)
+                        q3_tab, _, _ = calcular_cuantil_tabla_discreta(valores_u, Fi_arr, n, 0.75)
+                        s_tab = math.sqrt(var_tab)
+                        medidas_discretas = [
+                            ("Desviación media", dm_tab),
+                            ("Varianza muestral", var_tab),
+                            ("Error estándar", s_tab / math.sqrt(n)),
+                            ("Coeficiente de variación (%)", s_tab / abs(media_tab) * 100 if media_tab else np.nan),
+                            ("Mínimo", float(np.min(valores_u))),
+                            ("Máximo", float(np.max(valores_u))),
+                            ("Rango", float(np.max(valores_u) - np.min(valores_u))),
+                            ("Q1", q1_tab),
+                            ("Q3", q3_tab),
+                            ("IQR", q3_tab - q1_tab)
+                        ]
+                        for inicio in range(0, len(medidas_discretas), 5):
+                            cols_medidas = st.columns(5)
+                            for columna, (nombre_medida, valor_medida) in zip(
+                                cols_medidas, medidas_discretas[inicio:inicio + 5]
+                            ):
+                                columna.metric(
+                                    nombre_medida,
+                                    f"{valor_medida:.4g}" if np.isfinite(valor_medida) else "N/D"
+                                )
+                        registrar_resultado_analisis(
+                            "m1_desc",
+                            f"Tabla discreta de {v_freq}",
+                            {
+                                "n": n,
+                                "Media ponderada": f"{media_tab:.4g}",
+                                "Mediana": f"{mediana_tab:.4g}",
+                                "Moda": moda_tab_str,
+                                "Desviación media": f"{dm_tab:.4g}",
+                                "Varianza muestral": f"{var_tab:.4g}",
+                                "Desviación estándar": f"{math.sqrt(var_tab):.4g}",
+                                "Error estándar": f"{s_tab / math.sqrt(n):.4g}",
+                                "Q1": f"{q1_tab:.4g}",
+                                "Q3": f"{q3_tab:.4g}",
+                                "IQR": f"{q3_tab - q1_tab:.4g}",
+                                "Rango": f"{np.max(valores_u) - np.min(valores_u):.4g}"
+                            },
+                            "Las medidas se calcularon ponderando cada valor por su frecuencia absoluta."
+                        )
+
+                    with col_g:
+                        fig, ax = plt.subplots(figsize=(6, 4))
+                        ax.bar(valores_u.astype(str), fi_arr, color='#2b5c8f', edgecolor='black', alpha=0.85)
+                        ax.set_title(f"Frecuencias Puntuales de {v_freq}")
+                        ax.set_xlabel(v_freq)
+                        ax.set_ylabel("Frecuencia Absoluta (fi)")
+                        if len(valores_u) > 10:
+                            plt.xticks(rotation=45)
+                        ax.grid(True, linestyle='--', alpha=0.3)
+                        st.pyplot(fig)
+
+                    st.divider()
+                    st.subheader("🎯 Calculadora Interactiva de Posición en Tabla Discreta (Qk, Dk, Pk)")
+                    cc1, cc2 = st.columns([1, 2])
+                    familia_c = cc1.selectbox("Medida de posición:", ["Cuartil (Qk)", "Decil (Dk)", "Percentil (Pk)"])
+                    if familia_c == "Cuartil (Qk)":
+                        k_pos = cc1.slider("Seleccione k (1 a 3):", 1, 3, 1)
+                        frac = k_pos / 4.0
+                        etiqueta_c = f"Q_{k_pos}"
+                    elif familia_c == "Decil (Dk)":
+                        k_pos = cc1.slider("Seleccione k (1 a 9):", 1, 9, 5)
+                        frac = k_pos / 10.0
+                        etiqueta_c = f"D_{k_pos}"
+                    else:
+                        k_pos = cc1.slider("Seleccione k (1 a 99):", 1, 99, 75)
+                        frac = k_pos / 100.0
+                        etiqueta_c = f"P_{{{k_pos}}}"
+
+                    val_c, _, exp_c = calcular_cuantil_tabla_discreta(valores_u, Fi_arr, n, frac)
+                    cc2.success(f"**Resultado de ${etiqueta_c} = {val_c:.4g}$**\n\n{exp_c}")
+
+                # --------------------------------------------------------------
+                # MODO B: TABLA CONTINUA EN INTERVALOS (REGLA DE STURGES)
+                # --------------------------------------------------------------
+                else:
+                    xmin, xmax = float(serie.min()), float(serie.max())
+                    rango = xmax - xmin
+                    k_sturges = max(2, round(1 + 3.322 * math.log10(n)))
+
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("n (Datos)", n)
+                    c2.metric("Rango (R)", f"{rango:.4g}")
+                    c3.metric("k sugerido (Sturges)", k_sturges)
+                    k_sel = st.slider("Ajustar número de intervalos (k):", 2, min(30, max(5, n)), min(k_sturges, max(2, n)))
+                    ancho = rango / k_sel if rango > 0 else 1.0
+                    c4.metric("Ancho de clase (A)", f"{ancho:.4g}")
+
+                    if rango > 0:
+                        bins = np.linspace(xmin, xmax, k_sel + 1)
+                    else:
+                        bins = xmin + np.arange(k_sel + 1) - k_sel / 2
+                    conteos, bordes = np.histogram(serie, bins=bins)
+
+                    filas = []
+                    f_ac, h_ac = 0, 0.0
+                    for i in range(k_sel):
+                        fi = int(conteos[i])
+                        f_ac += fi
+                        hi = fi / n
+                        h_ac += hi
+                        filas.append({
+                            "Clase": i + 1,
+                            "Intervalo": f"[{bordes[i]:.2f}, {bordes[i+1]:.2f}{']' if i == k_sel-1 else ')'}",
+                            "Marca (Xi)": round((bordes[i] + bordes[i+1]) / 2, 4),
+                            "fi": fi,
+                            "Fi": f_ac,
+                            "hi": round(hi, 4),
+                            "Hi": round(h_ac, 4),
+                            "Porcentaje (%)": round(hi * 100, 2)
+                        })
+                    st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+
+                    est_intervalos = calcular_estadisticos_intervalos(bordes, conteos)
+                    registrar_resultado_analisis(
+                        "m1_desc",
+                        f"Medidas estimadas en intervalos para {v_freq}",
+                        est_intervalos,
+                        "Estas medidas son aproximadas: usan marcas de clase e interpolación, y no sustituyen los resultados exactos obtenidos con los datos individuales."
+                    )
+                    st.markdown("#### Medidas estimadas desde los intervalos")
+                    st.caption(
+                        "Son aproximaciones: usan la marca de clase para representar cada intervalo "
+                        "y suponen una distribución uniforme dentro de la clase para interpolar cuantiles."
+                    )
+                    metricas_intervalos = [
+                        ("Media", est_intervalos["Media estimada"]),
+                        ("Mediana", est_intervalos["Mediana estimada"]),
+                        ("Moda", est_intervalos["Moda estimada"]),
+                        ("Desv. media", est_intervalos["Desviación media estimada"]),
+                        ("Desv. estándar", est_intervalos["Desviación estándar estimada"]),
+                        ("Varianza muestral", est_intervalos["Varianza estimada (muestral)"]),
+                        ("Error estándar", est_intervalos["Error estándar estimado"]),
+                        ("CV (%)", est_intervalos["Coeficiente de variación (%)"]),
+                        ("Q1", est_intervalos["Q1 estimado"]),
+                        ("Q3", est_intervalos["Q3 estimado"]),
+                        ("IQR", est_intervalos["IQR estimado"]),
+                        ("Asimetría", est_intervalos["Asimetría estimada"]),
+                        ("Curtosis (exceso)", est_intervalos["Curtosis estimada (exceso)"]),
+                        ("Rango", est_intervalos["Rango observado"])
+                    ]
+                    for inicio in range(0, len(metricas_intervalos), 5):
+                        columnas_metricas = st.columns(5)
+                        for columna, (etiqueta, valor) in zip(
+                            columnas_metricas, metricas_intervalos[inicio:inicio + 5]
+                        ):
+                            columna.metric(etiqueta, f"{valor:.4g}" if np.isfinite(valor) else "N/D")
+                    tipo_cuantil = st.selectbox(
+                        "Cuantil agrupado a estimar:",
+                        ["Cuartil", "Decil", "Percentil"],
+                        key="m1_tipo_cuantil_intervalos"
+                    )
+                    c_k, c_resultado = st.columns([1, 3])
+                    if tipo_cuantil == "Cuartil":
+                        k_c = c_k.slider("k:", 1, 3, 1, key="m1_k_c_intervalos")
+                        frac_c = k_c / 4
+                        etiqueta_c = f"Q{k_c}"
+                    elif tipo_cuantil == "Decil":
+                        k_c = c_k.slider("k:", 1, 9, 5, key="m1_k_d_intervalos")
+                        frac_c = k_c / 10
+                        etiqueta_c = f"D{k_c}"
+                    else:
+                        k_c = c_k.slider("k:", 1, 99, 75, key="m1_k_p_intervalos")
+                        frac_c = k_c / 100
+                        etiqueta_c = f"P{k_c}"
+                    resultado_c = calcular_cuantil_intervalos(bordes, conteos, frac_c)
+                    c_resultado.info(
+                        f"**{etiqueta_c} agrupado estimado = {resultado_c:.4g}**. "
+                        "La estimación usa interpolación dentro de la clase que contiene la posición."
+                    )
+
+                    fig, ax = plt.subplots(figsize=(9, 4))
+                    ax.hist(serie, bins=bins, edgecolor='black', color='#4c78a8', alpha=0.75, label='Histograma')
+                    ax.plot([f["Marca (Xi)"] for f in filas], conteos, color='#e45756', marker='o', linewidth=2, label='Polígono de frecuencias')
+                    ax.set_title(f"Histograma y Polígono de {v_freq} (k = {k_sel})")
+                    ax.set_xlabel(v_freq)
+                    ax.set_ylabel("Frecuencia (fi)")
+                    ax.legend()
+                    ax.grid(True, linestyle='--', alpha=0.3)
+                    st.pyplot(fig)
+
+    # --- SUBPESTAÑA 3: GRÁFICOS SIMPLES Y COMPARATIVOS ---
+    with sub3:
+        grafico = st.selectbox(
+            "Seleccione el diagrama que desea proyectar:",
+            [
+                "Diagrama de Cajas Comparativo (Boxplot Simple o Agrupado)",
+                "Barras de Frecuencia Categórica",
+                "Diagrama de Pareto",
+                "Diagrama de Barras Agrupadas (Comparar 2 o más muestras/categorías)",
+                "Histograma y Densidad (KDE)",
+                "Polígono de Frecuencias",
+                "Ojiva (Frecuencia Acumulada)",
+                "Diagrama Circular / Pastel",
+                "Diagrama de Dispersión (2 variables numéricas)"
+            ]
+        )
+
+        fig, ax = plt.subplots(figsize=(9.5, 4.8))
+
+        if grafico == "Barras de Frecuencia Categórica" and cols_cat_disponibles:
+            variable_cat = st.selectbox("Variable categórica:", cols_cat_disponibles, key="bar_cat")
+            vc = df[variable_cat].astype("object").fillna("Sin dato").value_counts()
+            ax.bar(vc.index.astype(str), vc.values, color="#4c78a8", edgecolor="black")
+            ax.set_title("Frecuencia por categoría")
+            ax.set_ylabel("Frecuencia absoluta")
+            plt.xticks(rotation=25, ha="right")
+
+        elif grafico == "Diagrama de Pareto" and cols_cat_disponibles:
+            variable_cat = st.selectbox("Variable categórica:", cols_cat_disponibles, key="pareto_cat")
+            vc = df[variable_cat].astype("object").fillna("Sin dato").value_counts()
+            vc = vc.head(15)
+            ax.bar(vc.index.astype(str), vc.values, color="#4c78a8", edgecolor="black")
+            ax.set_title("Diagrama de Pareto")
+            ax.set_ylabel("Frecuencia absoluta")
+            ax.tick_params(axis="x", rotation=25)
+            ax_pct = ax.twinx()
+            acumulado_pct = vc.cumsum() / vc.sum() * 100
+            ax_pct.plot(
+                np.arange(len(vc)),
+                acumulado_pct.values,
+                color="#e45756",
+                marker="o",
+                linewidth=2
+            )
+            ax_pct.set_ylabel("Porcentaje acumulado (%)")
+            ax_pct.set_ylim(0, 105)
+            ax_pct.axhline(80, color="gray", linestyle="--", linewidth=1)
+
+        elif grafico in ("Polígono de Frecuencias", "Ojiva (Frecuencia Acumulada)") and cols_num:
+            vx = st.selectbox("Variable numérica:", cols_num, key="poly_num")
+            nb = st.slider("Número de intervalos:", 3, 40, 10, key="poly_bins")
+            valores = df[vx].dropna().to_numpy(dtype=float)
+            if len(valores) < 2 or np.min(valores) == np.max(valores):
+                st.warning("Se necesitan al menos dos valores numéricos distintos para construir este gráfico.")
+            else:
+                conteos_g, bordes_g = np.histogram(valores, bins=nb)
+                marcas_g = (bordes_g[:-1] + bordes_g[1:]) / 2
+                if grafico == "Polígono de Frecuencias":
+                    ax.plot(marcas_g, conteos_g, marker="o", color="#4c78a8", linewidth=2)
+                    ax.set_title(f"Polígono de frecuencias de {vx}")
+                    ax.set_ylabel("Frecuencia absoluta")
+                else:
+                    acumulada_g = np.r_[0, np.cumsum(conteos_g)]
+                    ax.plot(
+                        bordes_g,
+                        acumulada_g,
+                        marker="o",
+                        drawstyle="steps-post",
+                        color="#e45756",
+                        linewidth=2
+                    )
+                    ax.set_title(f"Ojiva de {vx}")
+                    ax.set_ylabel("Frecuencia acumulada")
+                ax.set_xlabel(vx)
+
+        elif grafico == "Diagrama de Cajas Comparativo (Boxplot Simple o Agrupado)" and cols_num:
+            c1, c2, c3 = st.columns(3)
+            vy = c1.selectbox("Variable numérica (Y):", cols_num, key="bx_y")
+            vx = c2.selectbox("Agrupar por (X):", ["Ninguna"] + cols_cat_disponibles, key="bx_x")
+            vhue = c3.selectbox("Subdividir por color (opcional):", ["Ninguna"] + cols_cat_disponibles, key="bx_hue")
+
+            if vx == "Ninguna":
+                sns.boxplot(y=df[vy], color='#72b7b2', ax=ax, showmeans=True,
+                            meanprops={"marker": "D", "markerfacecolor": "red", "markeredgecolor": "black"})
+                ax.set_title(f"Boxplot de {vy} (Rombo rojo = Media)")
+            else:
+                top_x = df[vx].value_counts().head(10).index
+                df_sub = df[df[vx].isin(top_x)]
+                if vhue != "Ninguna" and vhue != vx:
+                    top_h = df_sub[vhue].value_counts().head(5).index
+                    df_sub = df_sub[df_sub[vhue].isin(top_h)]
+                    sns.boxplot(data=df_sub, x=vx, y=vy, hue=vhue, palette='Set2', ax=ax)
+                else:
+                    sns.boxplot(data=df_sub, x=vx, y=vy, hue=vx, palette='Set2', legend=False, ax=ax, showmeans=True,
+                                meanprops={"marker": "D", "markerfacecolor": "red", "markeredgecolor": "black"})
+                ax.set_title(f"Comparación de {vy} por {vx}")
+                plt.xticks(rotation=25)
+
+        elif grafico == "Diagrama de Barras Agrupadas (Comparar 2 o más muestras/categorías)":
+            modo_bar = st.radio(
+                "Tipo de comparación en barras agrupadas:",
+                ["Frecuencias de dos variables categóricas", "Promedio de una variable numérica agrupada por categorías"],
+                horizontal=True
+            )
+            if modo_bar == "Frecuencias de dos variables categóricas" and len(cols_cat_disponibles) >= 2:
+                c1, c2, c3 = st.columns(3)
+                cat1 = c1.selectbox("Categoría principal (Eje X):", cols_cat_disponibles, index=0, key="bg_c1")
+                cat2 = c2.selectbox("Subgrupo comparativo (Color):", [c for c in cols_cat_disponibles if c != cat1], key="bg_c2")
+                apilado = c3.checkbox("Apilar barras (Stacked)", value=False)
+
+                top1 = df[cat1].value_counts().head(8).index
+                top2 = df[cat2].value_counts().head(5).index
+                ct = pd.crosstab(df[df[cat1].isin(top1)][cat1], df[df[cat2].isin(top2)][cat2])
+                ct.plot(kind='bar', stacked=apilado, ax=ax, colormap='Set2', edgecolor='black')
+                ax.set_title(f"Diagrama de Barras Agrupadas: {cat1} vs. {cat2}")
+                ax.set_ylabel("Frecuencia (n)")
+                plt.xticks(rotation=25)
+            elif modo_bar == "Promedio de una variable numérica agrupada por categorías" and cols_num and cols_cat_disponibles:
+                c1, c2, c3 = st.columns(3)
+                vy = c1.selectbox("Variable numérica (Promedio Y):", cols_num, key="bgm_y")
+                cat1 = c2.selectbox("Categoría Eje X:", cols_cat_disponibles, key="bgm_x")
+                cat2 = c3.selectbox("Subgrupo (Color - opcional):", ["Ninguna"] + [c for c in cols_cat_disponibles if c != cat1], key="bgm_h")
+
+                top1 = df[cat1].value_counts().head(8).index
+                df_sub = df[df[cat1].isin(top1)]
+                if cat2 == "Ninguna":
+                    sns.barplot(data=df_sub, x=cat1, y=vy, hue=cat1, palette='viridis', legend=False, errorbar=('ci', 95), ax=ax)
+                else:
+                    top2 = df_sub[cat2].value_counts().head(5).index
+                    df_sub = df_sub[df_sub[cat2].isin(top2)]
+                    sns.barplot(data=df_sub, x=cat1, y=vy, hue=cat2, palette='Set2', errorbar=('ci', 95), ax=ax)
+                ax.set_title(f"Promedio de {vy} por {cat1} (Barras con IC 95%)")
+                plt.xticks(rotation=25)
+            else:
+                st.warning("Se requieren columnas categóricas/numéricas compatibles para este gráfico.")
+
+        elif grafico == "Histograma y Densidad (KDE)" and cols_num:
+            c1, c2 = st.columns(2)
+            vx = c1.selectbox("Variable numérica:", cols_num, key="hk_x")
+            nb = c2.slider("Intervalos (bins):", 3, 40, 10, key="hk_b")
+            sns.histplot(data=df, x=vx, bins=nb, kde=True, color='#2b5c8f', ax=ax)
+            ax.axvline(df[vx].mean(), color='red', linestyle='--', label=f"Media = {df[vx].mean():.2f}")
+            ax.axvline(df[vx].median(), color='green', linestyle='-', label=f"Mediana = {df[vx].median():.2f}")
+            ax.legend()
+
+        elif grafico == "Diagrama Circular / Pastel" and cols_cat_disponibles:
+            vc = st.selectbox("Variable categórica:", cols_cat_disponibles, key="pie_c")
+            cont = df[vc].astype("object").fillna("Sin dato").value_counts().head(8)
+            ax.pie(cont.values, labels=cont.index.astype(str), autopct='%1.1f%%', startangle=90, colors=sns.color_palette('pastel'))
+            ax.set_title(f"Composición porcentual de {vc}")
+
+        elif grafico == "Diagrama de Dispersión (2 variables numéricas)" and len(cols_num) >= 2:
+            c1, c2, c3 = st.columns(3)
+            vx = c1.selectbox("Eje X:", cols_num, index=0, key="sp_x")
+            vy = c2.selectbox("Eje Y:", cols_num, index=1, key="sp_y")
+            vh = c3.selectbox("Color por grupo:", ["Ninguna"] + cols_cat_disponibles, key="sp_h")
+            if vh == "Ninguna":
+                sns.scatterplot(data=df, x=vx, y=vy, alpha=0.7, ax=ax)
+            else:
+                sns.scatterplot(data=df, x=vx, y=vy, hue=vh, alpha=0.8, ax=ax)
+            ax.set_title(f"Dispersión: {vy} vs. {vx}")
+
+        else:
+            st.warning("No hay variables del tipo requerido para el gráfico seleccionado.")
+
+        ax.grid(True, linestyle='--', alpha=0.3)
+        plt.tight_layout()
+        st.pyplot(fig)
+
+
+def mostrar_modulo_descriptiva(df: pd.DataFrame):
+    st.title("📐 Módulo 1: Estadística Descriptiva y Visualización")
+    renderizar_flujo_pedagogico(
+        clave_modulo="m1_desc",
+        funcion_teoria=_vista_teoria,
+        funcion_ejemplo=_vista_ejemplo,
+        funcion_practica=_vista_practica,
+        df=df,
+        objetivos=[
+            "Identificar variables cualitativas y cuantitativas.",
+            "Calcular medidas de tendencia central, posición y dispersión.",
+            "Seleccionar gráficos apropiados para el tipo de datos.",
+            "Interpretar los resultados sin confundir asociación con causalidad."
+        ],
+        errores_comunes=[
+            "Usar la media con datos severamente sesgados sin revisar la mediana.",
+            "Interpretar categorías como números solo por estar codificadas.",
+            "Confundir frecuencia absoluta con frecuencia relativa.",
+            "Elegir un gráfico por apariencia y no por el tipo de variable."
+        ]
+    )
