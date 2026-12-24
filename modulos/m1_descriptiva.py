@@ -18,6 +18,7 @@ def _renderizar_visualizador_kde(
     datos: list[float] | None = None,
     muestras: list[list[float]] | None = None,
     etiquetas: list[str] | None = None,
+    series: list[dict] | None = None,
 ):
     ruta_html = (
         Path(__file__).resolve().parent.parent
@@ -26,54 +27,81 @@ def _renderizar_visualizador_kde(
     )
     html_kde = ruta_html.read_text(encoding="utf-8")
 
-    if datos is not None:
-        if not datos or not np.isfinite(datos).all():
-            raise ValueError("El visualizador KDE requiere valores finitos.")
+    if series is not None and any(value is not None for value in (datos, muestras, etiquetas)):
+        raise ValueError("Pasa series o el formato anterior, no ambos.")
+
+    if series is None:
+        if muestras is not None:
+            datos_muestras = ([datos] if datos is not None else []) + list(muestras)
+            nombres = etiquetas or [
+                f"Muestra {chr(65 + indice)}" for indice in range(len(datos_muestras))
+            ]
+            if len(nombres) != len(datos_muestras):
+                raise ValueError("Cada muestra debe tener una etiqueta.")
+            paleta = ["#2563eb", "#e11d48", "#059669", "#d97706"]
+            series = [
+                {"name": nombre, "color": paleta[indice % len(paleta)], "data": muestra}
+                for indice, (nombre, muestra) in enumerate(zip(nombres, datos_muestras))
+            ]
+        elif datos is not None:
+            series = [{"name": "Muestra 1", "color": "#2563eb", "data": datos}]
+
+    if series is not None:
+        if not series:
+            raise ValueError("El visualizador requiere al menos una serie.")
+        series_validadas = []
+        paleta = ["#2563eb", "#e11d48", "#059669", "#d97706"]
+        for indice, serie in enumerate(series):
+            if not isinstance(serie, dict) or not {"name", "data"}.issubset(serie):
+                raise ValueError("Cada serie debe incluir 'name' y 'data'.")
+            try:
+                valores_serie = np.asarray(serie["data"], dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Los datos de {serie['name']} deben ser numéricos.") from exc
+            if (
+                valores_serie.size < 2
+                or not np.isfinite(valores_serie).all()
+                or np.unique(valores_serie).size < 2
+            ):
+                raise ValueError(f"{serie['name']} requiere al menos dos valores finitos distintos.")
+            color = str(serie.get("color", paleta[indice % len(paleta)]))
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise ValueError(f"El color de {serie['name']} debe ser hexadecimal #RRGGBB.")
+            series_validadas.append({
+                "name": str(serie["name"]),
+                "color": color,
+                "data": valores_serie.tolist(),
+            })
+
+        series_json = json.dumps(series_validadas, ensure_ascii=False).replace("<", "\\u003c")
         html_kde, reemplazos = re.subn(
-            r"const DATA = \[[^\]]*\];",
-            lambda _: f"const DATA = {json.dumps(datos)};",
+            r"const SERIES = \[[\s\S]*?\n    \];",
+            lambda _: f"const SERIES = {series_json};",
             html_kde,
             count=1,
         )
         if reemplazos != 1:
-            raise ValueError(f"No se encontró el arreglo DATA en {ruta_html}.")
-
-    if muestras is not None:
-        if not 2 <= len(muestras) <= 5:
-            raise ValueError("El visualizador comparativo admite de 2 a 5 muestras.")
-        nombres_muestras = etiquetas or [
-            f"Muestra {chr(65 + indice)}" for indice in range(len(muestras))
-        ]
-        if len(nombres_muestras) != len(muestras):
-            raise ValueError("Cada muestra debe tener una etiqueta.")
-        muestras_json = [
-            np.asarray(muestra, dtype=float).tolist()
-            for muestra in muestras
-        ]
-        if any(not muestra or not np.isfinite(muestra).all() for muestra in muestras_json):
-            raise ValueError("Cada muestra debe contener valores numéricos finitos.")
-        comparacion_json = json.dumps(muestras_json[1:]).replace("<", "\\u003c")
-        etiquetas_json = json.dumps(nombres_muestras).replace("<", "\\u003c")
-        html_kde, reemplazos_comparacion = re.subn(
-            r"const COMPARISON_DATA = \[\];",
-            lambda _: f"const COMPARISON_DATA = {comparacion_json};",
-            html_kde,
-            count=1,
-        )
-        html_kde, reemplazos_etiquetas = re.subn(
-            r'const SERIES_LABELS = \["Datos de ejemplo"\];',
-            lambda _: f"const SERIES_LABELS = {etiquetas_json};",
-            html_kde,
-            count=1,
-        )
-        if reemplazos_comparacion != 1 or reemplazos_etiquetas != 1:
-            raise ValueError(f"No se encontraron los marcadores de muestras en {ruta_html}.")
+            raise ValueError(f"No se encontró el marcador SERIES en {ruta_html}.")
 
     components.html(html_kde, height=850, scrolling=True)
 
 
 def _parsear_datos_kde(texto: str) -> list[float]:
     return parsear_lista_numerica(texto)
+
+
+def _serie_numerica_por_grupo(
+    df: pd.DataFrame,
+    variable: str,
+    grupo_columna: str | None = None,
+    grupo: object | None = None,
+) -> pd.Series:
+    if grupo_columna is not None:
+        if grupo is None:
+            return pd.Series(dtype=float)
+        df = df.loc[df[grupo_columna] == grupo]
+    serie = pd.to_numeric(df[variable], errors="coerce").dropna()
+    return serie[np.isfinite(serie.to_numpy(dtype=float))]
 
 
 def _evaluar_kde_gaussiana(
@@ -500,7 +528,13 @@ def _mostrar_teoria_kde():
     with st.expander(
         "Ampliar sobre la función de densidad (Visualizador interactivo KDE)"
     ):
-        _renderizar_visualizador_kde()
+        _renderizar_visualizador_kde(
+            series=[{
+                "name": "Datos de ejemplo",
+                "color": "#2563eb",
+                "data": [12, 15, 16, 18, 19, 20, 21, 22, 22, 24, 25, 26, 28, 30, 31, 33, 35, 38, 42, 52],
+            }]
+        )
 
 
 def _vista_ejemplo():
@@ -718,9 +752,19 @@ def _vista_ejemplo():
 def _vista_practica(df: pd.DataFrame):
     cols_num = df.select_dtypes(include=[np.number]).columns.tolist()
     cols_cat = df.select_dtypes(include=["object", "category", "bool", "string"]).columns.tolist()
+    es_muestras_manuales = (
+        set(df.columns) == {"Muestra", "Valor"}
+        and "Muestra" in df
+        and "Valor" in cols_num
+        and df["Muestra"].nunique(dropna=True) > 1
+    )
     cols_cat_disponibles = cols_cat + [
         c for c in cols_num
         if df[c].nunique(dropna=True) <= 8 and c not in cols_cat
+    ]
+    cols_cat_frecuencia = [
+        columna for columna in cols_cat_disponibles
+        if not (es_muestras_manuales and columna == "Muestra")
     ]
 
     sub1, sub2, sub3 = st.tabs([
@@ -783,11 +827,20 @@ def _vista_practica(df: pd.DataFrame):
 
     # --- SUBPESTAÑA 2: TABLAS DE FRECUENCIAS (DISCRETA VS. INTERVALOS) ---
     with sub2:
-        if cols_cat_disponibles:
+        if es_muestras_manuales:
+            with st.expander("Ver tamaño de cada muestra cargada"):
+                tamanos_muestras = (
+                    df["Muestra"].value_counts(dropna=False)
+                    .rename_axis("Muestra")
+                    .reset_index(name="n")
+                )
+                st.dataframe(tamanos_muestras, use_container_width=True, hide_index=True)
+
+        if cols_cat_frecuencia:
             st.subheader("Tabla de frecuencias para variables categóricas")
             var_cat_freq = st.selectbox(
                 "Seleccione una variable categórica:",
-                cols_cat_disponibles,
+                cols_cat_frecuencia,
                 help="Las columnas numéricas con pocos valores se incluyen como posibles códigos categóricos; compruebe su significado.",
                 key="m1_cat_freq"
             )
@@ -814,14 +867,63 @@ def _vista_practica(df: pd.DataFrame):
             )
 
         if not cols_num:
-            if not cols_cat_disponibles:
+            if not cols_cat_frecuencia and not es_muestras_manuales:
                 st.warning("La tabla no contiene variables numéricas ni categóricas.")
             else:
                 st.info("Este conjunto contiene variables categóricas; se muestra su tabla de frecuencias.")
         else:
             c_var, c_tipo = st.columns([1, 1.5])
             v_freq = c_var.selectbox("Variable numérica a tabular:", cols_num, key="m1_vfreq")
-            serie = df[v_freq].dropna()
+            grupo_columna = None
+            grupo_seleccionado = None
+            alcance_frecuencias = "Todas las observaciones combinadas (global)"
+            columnas_grupo_frecuencias = [
+                columna for columna in cols_cat_disponibles if columna != v_freq
+            ]
+            if columnas_grupo_frecuencias:
+                alcance_frecuencias = st.radio(
+                    "Alcance de la tabla numérica:",
+                    [
+                        "Por muestra / grupo independiente",
+                        "Todas las observaciones combinadas (global)",
+                    ],
+                    index=0 if es_muestras_manuales else 1,
+                    horizontal=True,
+                    key="m1_alcance_frecuencias",
+                )
+                if alcance_frecuencias.startswith("Por muestra"):
+                    grupo_columna = st.selectbox(
+                        "Columna de muestra / grupo:",
+                        columnas_grupo_frecuencias,
+                        index=(
+                            columnas_grupo_frecuencias.index("Muestra")
+                            if es_muestras_manuales and "Muestra" in columnas_grupo_frecuencias
+                            else 0
+                        ),
+                        key="m1_grupo_frecuencias",
+                    )
+                    grupos_disponibles = df[grupo_columna].dropna().unique().tolist()
+                    if not grupos_disponibles:
+                        st.warning("La columna seleccionada no contiene grupos válidos.")
+                        grupo_seleccionado = None
+                    else:
+                        grupo_seleccionado = st.selectbox(
+                            "Ver muestra / grupo:",
+                            grupos_disponibles,
+                            format_func=str,
+                            key="m1_grupo_actual_frecuencias",
+                        )
+            serie = _serie_numerica_por_grupo(
+                df,
+                v_freq,
+                grupo_columna,
+                grupo_seleccionado,
+            )
+            contexto_grupo = (
+                f" por {grupo_columna} = {grupo_seleccionado}"
+                if grupo_columna is not None and grupo_seleccionado is not None
+                else ""
+            )
             n = len(serie)
             n_unicos = serie.nunique()
 
@@ -876,6 +978,10 @@ def _vista_practica(df: pd.DataFrame):
                         m2.metric("Mediana (Me)", f"{mediana_tab:.4g}")
                         m3.metric("Moda (Mo)", moda_tab_str)
                         m4.metric("Desv. Estándar (s)", f"{math.sqrt(var_tab):.4g}")
+                        st.caption(
+                            f"n = {n} · Rango = "
+                            f"{float(np.max(valores_u) - np.min(valores_u)):.4g}"
+                        )
                         q1_tab, _, _ = calcular_cuantil_tabla_discreta(valores_u, Fi_arr, n, 0.25)
                         q3_tab, _, _ = calcular_cuantil_tabla_discreta(valores_u, Fi_arr, n, 0.75)
                         s_tab = math.sqrt(var_tab)
@@ -902,7 +1008,7 @@ def _vista_practica(df: pd.DataFrame):
                                 )
                         registrar_resultado_analisis(
                             "m1_desc",
-                            f"Tabla discreta de {v_freq}",
+                            f"Tabla discreta de {v_freq}{contexto_grupo}",
                             {
                                 "n": n,
                                 "Media ponderada": f"{media_tab:.4g}",
@@ -981,6 +1087,8 @@ def _vista_practica(df: pd.DataFrame):
                         "bordes": bordes,
                         "conteos": conteos,
                         "etiquetas": etiquetas_intervalos,
+                        "grupo_columna": grupo_columna,
+                        "grupo_seleccionado": grupo_seleccionado,
                     }
 
                     filas = []
@@ -1005,7 +1113,7 @@ def _vista_practica(df: pd.DataFrame):
                     est_intervalos = calcular_estadisticos_intervalos(bordes, conteos)
                     registrar_resultado_analisis(
                         "m1_desc",
-                        f"Medidas estimadas en intervalos para {v_freq}",
+                        f"Medidas estimadas en intervalos para {v_freq}{contexto_grupo}",
                         est_intervalos,
                         "Estas medidas son aproximadas: usan marcas de clase e interpolación, y no sustituyen los resultados exactos obtenidos con los datos individuales."
                     )
@@ -1069,6 +1177,8 @@ def _vista_practica(df: pd.DataFrame):
                     ax.legend()
                     ax.grid(True, linestyle='--', alpha=0.3)
                     st.pyplot(fig)
+            else:
+                st.info("Se necesitan al menos dos observaciones numéricas válidas para construir la tabla.")
 
     # --- SUBPESTAÑA 3: GRÁFICOS SIMPLES Y COMPARATIVOS ---
     with sub3:
@@ -1135,7 +1245,48 @@ def _vista_practica(df: pd.DataFrame):
 
         elif opciones_graficos and grafico in ("Polígono de Frecuencias", "Ojiva (Frecuencia Acumulada)"):
             vx = st.selectbox("Variable numérica:", cols_num, key="poly_num")
-            valores = df[vx].dropna().to_numpy(dtype=float)
+            columnas_grupo_grafico = [
+                columna for columna in cols_cat_disponibles if columna != vx
+            ]
+            grupo_columna_grafico = None
+            grupo_seleccionado_grafico = None
+            df_grafico = df
+            if columnas_grupo_grafico:
+                alcance_grafico = st.radio(
+                    "Alcance del gráfico:",
+                    ["Por muestra / grupo independiente", "Todas las observaciones combinadas (global)"],
+                    index=0 if es_muestras_manuales else 1,
+                    horizontal=True,
+                    key="m1_alcance_poligono",
+                )
+                if alcance_grafico.startswith("Por muestra"):
+                    grupo_columna_grafico = st.selectbox(
+                        "Columna de muestra / grupo:",
+                        columnas_grupo_grafico,
+                        index=(
+                            columnas_grupo_grafico.index("Muestra")
+                            if es_muestras_manuales and "Muestra" in columnas_grupo_grafico
+                            else 0
+                        ),
+                        key="m1_grupo_poligono",
+                    )
+                    grupos_grafico = df[grupo_columna_grafico].dropna().unique().tolist()
+                    if grupos_grafico:
+                        grupo_seleccionado_grafico = st.selectbox(
+                            "Ver muestra / grupo:",
+                            grupos_grafico,
+                            format_func=str,
+                            key="m1_grupo_actual_poligono",
+                        )
+                        df_grafico = df.loc[
+                            df[grupo_columna_grafico] == grupo_seleccionado_grafico
+                        ]
+                    else:
+                        df_grafico = df.iloc[0:0]
+            valores = _serie_numerica_por_grupo(
+                df_grafico,
+                vx,
+            ).to_numpy(dtype=float)
             if len(valores) < 2 or np.min(valores) == np.max(valores):
                 st.warning("Se necesitan al menos dos valores numéricos distintos para construir este gráfico.")
                 mostrar_grafico = False
@@ -1143,21 +1294,40 @@ def _vista_practica(df: pd.DataFrame):
                 usa_intervalos_tabla = (
                     configuracion_intervalos is not None
                     and vx == configuracion_intervalos["variable"]
+                    and grupo_columna_grafico == configuracion_intervalos.get("grupo_columna")
+                    and grupo_seleccionado_grafico
+                    == configuracion_intervalos.get("grupo_seleccionado")
                 )
                 if usa_intervalos_tabla:
                     conteos_g = configuracion_intervalos["conteos"]
                     bordes_g = configuracion_intervalos["bordes"]
                     st.caption("Se reutilizan los intervalos seleccionados en la tabla de frecuencias.")
                 else:
-                    k_sturges = max(3, round(1 + 3.322 * math.log10(len(valores))))
+                    k_sturges = max(2, round(1 + 3.322 * math.log10(len(valores))))
+                    k_maximo = min(30, max(5, len(valores)))
                     nb = st.slider(
                         "Número de intervalos:",
-                        3,
-                        40,
-                        min(k_sturges, 40),
+                        2,
+                        k_maximo,
+                        min(k_sturges, k_maximo),
                         key="poly_bins"
                     )
                     conteos_g, bordes_g = np.histogram(valores, bins=nb)
+                k_grafico = len(conteos_g)
+                rango_grafico = float(np.max(valores) - np.min(valores))
+                ancho_grafico = (
+                    float(np.mean(np.diff(bordes_g)))
+                    if len(bordes_g) > 1
+                    else 0.0
+                )
+                m_n, m_rango, m_k, m_ancho = st.columns(4)
+                m_n.metric("n (muestra)", len(valores))
+                m_rango.metric("Rango", f"{rango_grafico:.4g}")
+                m_k.metric(
+                    "k (Sturges / usado)",
+                    f"{max(2, round(1 + 3.322 * math.log10(len(valores))))} / {k_grafico}",
+                )
+                m_ancho.metric("Ancho de clase", f"{ancho_grafico:.4g}")
                 marcas_g = (bordes_g[:-1] + bordes_g[1:]) / 2
                 if grafico == "Polígono de Frecuencias":
                     ax.plot(marcas_g, conteos_g, marker="o", color="#4c78a8", linewidth=2)
@@ -1241,40 +1411,103 @@ def _vista_practica(df: pd.DataFrame):
                 plt.xticks(rotation=25)
 
         elif opciones_graficos and grafico == "Histograma y Densidad (KDE)":
-            vx = st.selectbox("Variable numérica:", cols_num, key="hk_x")
-            valores = df[vx].dropna()
-            valores = valores[np.isfinite(valores.to_numpy(dtype=float))]
             comparar_muestras = st.radio(
                 "Modo de visualización KDE:",
-                ["Una muestra", "Comparar dos muestras"],
+                ["Una sola variable", "Comparar muestras (2 o 3)"],
                 horizontal=True,
-                key="hk_mode"
-            ) == "Comparar dos muestras"
+                key="hk_mode_23"
+            ) == "Comparar muestras (2 o 3)"
             datos_comparacion = None
-            etiquetas_muestras = [vx, "Muestra 2"]
-            columnas_agrupacion_kde = [
-                columna for columna in cols_cat_disponibles if columna != vx
-            ]
+            etiquetas_muestras = []
+            grupo_columna_kde = None
+            grupo_seleccionado_kde = None
 
             if comparar_muestras:
-                n_comparaciones = st.slider(
-                    "Número de muestras a comparar:",
-                    min_value=2,
-                    max_value=5,
-                    value=2,
-                    key="hk_n_comparisons"
+                n_comparaciones = st.radio(
+                    "Número de muestras:",
+                    [2, 3],
+                    horizontal=True,
+                    key="hk_n_comparisons_23",
                 )
-                origenes = ["Ingresar varias muestras manuales"]
-                if columnas_agrupacion_kde:
-                    origenes.append("Comparar grupos del archivo")
+                origenes = [
+                    "Una variable numérica + agrupación",
+                    "Seleccionar columnas numéricas",
+                    "Ingresar muestras manuales",
+                ]
                 origen = st.radio(
-                    "Origen de las muestras:",
+                    "¿Cómo vienen los grupos?",
                     origenes,
                     horizontal=True,
-                    key="hk_source"
+                    key="hk_source_format"
                 )
 
-                if origen == "Ingresar varias muestras manuales":
+                if origen == "Una variable numérica + agrupación":
+                    if not cols_cat_disponibles:
+                        vx = cols_num[0]
+                        st.warning("El archivo no contiene una columna categórica de agrupación.")
+                    else:
+                        c_variable, c_grupo = st.columns(2)
+                        vx = c_variable.selectbox(
+                            "Variable numérica:",
+                            cols_num,
+                            key="hk_x_by_group",
+                        )
+                        variable_grupo = c_grupo.selectbox(
+                            "Columna categórica de agrupación:",
+                            cols_cat_disponibles,
+                            key="hk_group_variable",
+                        )
+                        categorias = df[variable_grupo].dropna().unique().tolist()
+                        if len(categorias) < n_comparaciones:
+                            st.warning(
+                                f"Se requieren al menos {n_comparaciones} categorías no vacías "
+                                "para esta comparación."
+                            )
+                        else:
+                            categorias_seleccionadas = st.multiselect(
+                                "Grupos a comparar:",
+                                categorias,
+                                default=categorias[:n_comparaciones],
+                                format_func=str,
+                                key="hk_groups_selected",
+                            )
+                            if len(categorias_seleccionadas) != n_comparaciones:
+                                st.info(f"Seleccione exactamente {n_comparaciones} grupos.")
+                            else:
+                                datos_comparacion = [
+                                    df.loc[df[variable_grupo] == categoria, vx]
+                                    .dropna().to_numpy(dtype=float)
+                                    for categoria in categorias_seleccionadas
+                                ]
+                                datos_comparacion = [
+                                    muestra[np.isfinite(muestra)]
+                                    for muestra in datos_comparacion
+                                ]
+                                etiquetas_muestras = [
+                                    f"{variable_grupo}: {categoria}"
+                                    for categoria in categorias_seleccionadas
+                                ]
+                elif origen == "Seleccionar columnas numéricas":
+                    columnas_seleccionadas = st.multiselect(
+                        "Columnas numéricas (seleccione la cantidad indicada):",
+                        cols_num,
+                        default=cols_num[:n_comparaciones],
+                        key="hk_numeric_columns",
+                    )
+                    if len(columnas_seleccionadas) != n_comparaciones:
+                        st.info(f"Seleccione exactamente {n_comparaciones} columnas.")
+                    else:
+                        vx = columnas_seleccionadas[0]
+                        datos_comparacion = [
+                            df[columna].dropna().to_numpy(dtype=float)
+                            for columna in columnas_seleccionadas
+                        ]
+                        datos_comparacion = [
+                            muestra[np.isfinite(muestra)]
+                            for muestra in datos_comparacion
+                        ]
+                        etiquetas_muestras = columnas_seleccionadas
+                else:
                     columnas_muestras = st.columns(n_comparaciones)
                     datos_manuales = []
                     nombres_manuales = []
@@ -1300,47 +1533,71 @@ def _vista_practica(df: pd.DataFrame):
                     if not error_datos and len(datos_manuales) == n_comparaciones:
                         datos_comparacion = datos_manuales
                         etiquetas_muestras = nombres_manuales
-                else:
-                    variable_grupo = st.selectbox(
-                        "Separar por:",
-                        columnas_agrupacion_kde,
-                        key="hk_group_variable"
-                    )
-                    categorias = df[variable_grupo].dropna().unique().tolist()
-                    if len(categorias) < n_comparaciones:
-                        st.warning(
-                            f"Se requieren al menos {n_comparaciones} grupos no vacíos "
-                            "para esta comparación."
-                        )
-                    else:
-                        categorias_seleccionadas = st.multiselect(
-                            "Grupos a comparar:",
-                            categorias,
-                            default=categorias[:n_comparaciones],
-                            format_func=str,
-                            key="hk_groups_selected"
-                        )
-                        if len(categorias_seleccionadas) != n_comparaciones:
-                            st.info(f"Seleccione exactamente {n_comparaciones} grupos.")
-                        else:
-                            datos_comparacion = [
-                                df.loc[df[variable_grupo] == categoria, vx]
-                                .dropna().to_numpy(dtype=float)
-                                for categoria in categorias_seleccionadas
-                            ]
-                            datos_comparacion = [
-                                muestra[np.isfinite(muestra)]
-                                for muestra in datos_comparacion
-                            ]
-                            etiquetas_muestras = [
-                                f"{variable_grupo}: {categoria}"
-                                for categoria in categorias_seleccionadas
-                            ]
 
                 if datos_comparacion is not None:
                     valores = pd.Series(datos_comparacion[0], dtype=float)
+                    if origen == "Ingresar muestras manuales":
+                        vx = etiquetas_muestras[0]
                 else:
                     valores = pd.Series(dtype=float)
+                    vx = cols_num[0]
+            else:
+                vx = st.selectbox("Variable numérica:", cols_num, key="hk_x")
+                columnas_grupo_kde = [
+                    columna for columna in cols_cat_disponibles if columna != vx
+                ]
+                df_kde = df
+                if columnas_grupo_kde:
+                    alcance_kde = st.radio(
+                        "Datos para el histograma y la densidad:",
+                        ["Una muestra / grupo", "Todas las observaciones combinadas (global)"],
+                        index=0 if es_muestras_manuales else 1,
+                        horizontal=True,
+                        key="hk_alcance_muestra",
+                    )
+                    if alcance_kde == "Una muestra / grupo":
+                        grupo_columna_kde = st.selectbox(
+                            "Columna de muestra / grupo:",
+                            columnas_grupo_kde,
+                            index=(
+                                columnas_grupo_kde.index("Muestra")
+                                if es_muestras_manuales and "Muestra" in columnas_grupo_kde
+                                else 0
+                            ),
+                            key="hk_grupo_variable_individual",
+                        )
+                        categorias_kde = df[grupo_columna_kde].dropna().unique().tolist()
+                        if categorias_kde:
+                            grupo_seleccionado_kde = st.selectbox(
+                                "Ver muestra / grupo:",
+                                categorias_kde,
+                                format_func=str,
+                                key="hk_grupo_individual",
+                            )
+                            df_kde = df.loc[
+                                df[grupo_columna_kde] == grupo_seleccionado_kde
+                            ]
+                        else:
+                            df_kde = df.iloc[0:0]
+                valores = _serie_numerica_por_grupo(
+                    df_kde,
+                    vx,
+                )
+                etiquetas_muestras = [vx]
+
+            if comparar_muestras and datos_comparacion is not None:
+                valores = pd.Series(datos_comparacion[0], dtype=float)
+
+            if comparar_muestras and datos_comparacion is not None and not all(
+                len(muestra) > 1 and np.unique(muestra).size > 1
+                for muestra in datos_comparacion
+            ):
+                st.warning(
+                    "Cada muestra necesita al menos dos valores numéricos distintos "
+                    "para estimar y comparar densidades."
+                )
+                datos_comparacion = None
+                valores = pd.Series(dtype=float)
 
             if valores.empty:
                 if comparar_muestras and datos_comparacion is None:
@@ -1349,21 +1606,13 @@ def _vista_practica(df: pd.DataFrame):
                     st.warning(f"La variable {vx} no tiene valores numéricos válidos.")
                 mostrar_grafico = False
             else:
-                if comparar_muestras and datos_comparacion is not None:
-                    muestras_suficientes = all(
-                        len(muestra) > 1 and np.unique(muestra).size > 1
-                        for muestra in datos_comparacion
-                    )
-                    if not muestras_suficientes:
-                        st.warning(
-                            "Cada muestra necesita al menos dos valores numéricos distintos "
-                            "para estimar y comparar densidades."
-                        )
-                        mostrar_grafico = False
-
                 usa_intervalos_tabla = (
-                        configuracion_intervalos is not None
-                        and vx == configuracion_intervalos["variable"]
+                    not comparar_muestras
+                    and configuracion_intervalos is not None
+                    and vx == configuracion_intervalos["variable"]
+                    and grupo_columna_kde == configuracion_intervalos.get("grupo_columna")
+                    and grupo_seleccionado_kde
+                    == configuracion_intervalos.get("grupo_seleccionado")
                 )
                 if usa_intervalos_tabla:
                     bins_hist = configuracion_intervalos["bordes"]
@@ -1397,23 +1646,41 @@ def _vista_practica(df: pd.DataFrame):
                 else:
                     stat_param = "density"
                     c_eje.info(
-                        "La comparación usa densidad (área = 1) en ambas muestras "
-                        "para comparar sus formas con una misma escala."
+                        "Cada curva usa densidad (área = 1) y su propio ancho de banda "
+                        "de Silverman, para comparar formas con la misma escala."
                     )
 
-                datos_para_ancho = (
-                    np.concatenate(datos_comparacion)
+                muestras_kde = (
+                    list(zip(etiquetas_muestras, datos_comparacion))
                     if datos_comparacion is not None
-                    else valores.to_numpy(dtype=float)
+                    else [(vx, valores.to_numpy(dtype=float))]
                 )
-                # En la comparación se usa un ancho común calculado con ambas muestras.
-                n_val = len(datos_para_ancho)
-                s_val = float(np.std(datos_para_ancho, ddof=1))
-                q1_val, q3_val = np.quantile(datos_para_ancho, [0.25, 0.75])
-                q1_val, q3_val = float(q1_val), float(q3_val)
-                iqr_val = q3_val - q1_val
-                sigma_eff = min(s_val, iqr_val / 1.34) if iqr_val > 0 else s_val
-                h_silverman = 0.9 * sigma_eff * (n_val ** (-1 / 5))
+                estadisticos_bw = []
+                for etiqueta, muestra in muestras_kde:
+                    n_muestra = len(muestra)
+                    s_muestra = float(np.std(muestra, ddof=1)) if n_muestra > 1 else 0.0
+                    q1_muestra, q3_muestra = np.quantile(muestra, [0.25, 0.75])
+                    iqr_muestra = float(q3_muestra - q1_muestra)
+                    sigma_muestra = (
+                        min(s_muestra, iqr_muestra / 1.34)
+                        if iqr_muestra > 0
+                        else s_muestra
+                    )
+                    h_silverman_muestra = (
+                        0.9 * sigma_muestra * (n_muestra ** (-1 / 5))
+                        if n_muestra > 0
+                        else 0.0
+                    )
+                    estadisticos_bw.append({
+                        "Muestra": etiqueta,
+                        "n": n_muestra,
+                        "s": s_muestra,
+                        "Q1": float(q1_muestra),
+                        "Q3": float(q3_muestra),
+                        "IQR": iqr_muestra,
+                        "sigma_eff": sigma_muestra,
+                        "h_silverman": h_silverman_muestra,
+                    })
 
                 factor_bw = c_bw.slider(
                     "Ajuste de ancho de banda (multiplicador de h):",
@@ -1424,7 +1691,12 @@ def _vista_practica(df: pd.DataFrame):
                     help="1.0 = Regla de Silverman. < 1.0 muestra más detalle (picos); > 1.0 suaviza más.",
                     key="hk_bw"
                 )
-                h_actual = h_silverman * factor_bw
+                h_actuales = [
+                    dato["h_silverman"] * factor_bw
+                    for dato in estadisticos_bw
+                ]
+                for dato, h_muestra in zip(estadisticos_bw, h_actuales):
+                    dato["h_actual"] = h_muestra
 
                 titulo_visualizador = (
                     "Ampliar comparación de densidades (Visualizador interactivo KDE)"
@@ -1433,26 +1705,28 @@ def _vista_practica(df: pd.DataFrame):
                 )
                 with st.expander(titulo_visualizador):
                     if usar_kde:
-                        if datos_comparacion is None:
-                            _renderizar_visualizador_kde(valores.dropna().tolist())
-                        else:
-                            _renderizar_visualizador_kde(
-                                valores.dropna().tolist(),
-                                datos_comparacion,
-                                etiquetas_muestras,
-                            )
+                        colores_series = ["#2563eb", "#e11d48", "#059669", "#d97706"]
+                        series_visualizador = [
+                            {
+                                "name": etiqueta,
+                                "color": colores_series[indice % len(colores_series)],
+                                "data": np.asarray(muestra, dtype=float).tolist(),
+                            }
+                            for indice, (etiqueta, muestra) in enumerate(muestras_kde)
+                        ]
+                        _renderizar_visualizador_kde(series=series_visualizador)
                     else:
                         st.info(
                             "Se necesitan al menos dos valores numéricos distintos "
                             "en cada muestra para visualizar las KDE."
                         )
 
-                # Dibujar histograma y KDE usando el h controlado
-                colores_muestras = (
-                    sns.color_palette("colorblind", len(datos_comparacion)).as_hex()
-                    if datos_comparacion is not None
-                    else ["#2b5c8f"]
-                )
+                # Dibujar histograma y KDE con el ancho propio de cada muestra.
+                colores_muestras = ["#2563eb", "#e11d48", "#059669", "#d97706"]
+                colores_muestras = [
+                    colores_muestras[indice % len(colores_muestras)]
+                    for indice in range(len(muestras_kde))
+                ]
                 if mostrar_grafico:
                     if datos_comparacion is None:
                         sns.histplot(
@@ -1460,7 +1734,7 @@ def _vista_practica(df: pd.DataFrame):
                             bins=bins_hist,
                             stat=stat_param,
                             kde=False,
-                            color='#2b5c8f',
+                            color=colores_muestras[0],
                             ax=ax
                         )
                     else:
@@ -1476,15 +1750,15 @@ def _vista_practica(df: pd.DataFrame):
 
                 opciones_campanas = {}
                 if usar_kde:
-                    muestras_kde = (
-                        list(zip(etiquetas_muestras, datos_comparacion))
-                        if datos_comparacion is not None
-                        else [(vx, valores.to_numpy(dtype=float))]
-                    )
-                    for etiqueta, muestra in muestras_kde:
+                    for indice_muestra, (etiqueta, muestra) in enumerate(muestras_kde):
                         for indice, xi in enumerate(muestra):
                             opcion = f"{etiqueta} · dato {indice + 1} ({xi:g})"
-                            opciones_campanas[opcion] = (muestra, float(xi), etiqueta)
+                            opciones_campanas[opcion] = (
+                                muestra,
+                                float(xi),
+                                etiqueta,
+                                indice_muestra,
+                            )
 
                     mostrar_todas_campanas = st.checkbox(
                         "Mostrar todas las campanitas individuales",
@@ -1501,13 +1775,12 @@ def _vista_practica(df: pd.DataFrame):
                         )
 
                     datos_grafica = (
-                        np.concatenate(datos_comparacion)
-                        if datos_comparacion is not None
-                        else valores.to_numpy(dtype=float)
+                        np.concatenate([muestra for _, muestra in muestras_kde])
                     )
+                    h_max = max(h_actuales)
                     x_kde = np.linspace(
-                        float(np.min(datos_grafica) - 3 * h_actual),
-                        float(np.max(datos_grafica) + 3 * h_actual),
+                        float(np.min(datos_grafica) - 3 * h_max),
+                        float(np.max(datos_grafica) + 3 * h_max),
                         400
                     )
 
@@ -1515,7 +1788,7 @@ def _vista_practica(df: pd.DataFrame):
                         y_kde = _evaluar_kde_gaussiana(
                             valores.to_numpy(dtype=float),
                             x_kde,
-                            h_actual
+                            h_actuales[0]
                         )
                         if stat_param == "count":
                             if isinstance(bins_hist, (int, np.integer)):
@@ -1523,23 +1796,37 @@ def _vista_practica(df: pd.DataFrame):
                             else:
                                 ancho_clase = float(np.mean(np.diff(bins_hist)))
                             y_kde *= len(valores) * ancho_clase
-                        ax.plot(x_kde, y_kde, color="#e45756", linewidth=2.2, label=f"KDE (h={h_actual:.3g})")
+                        ax.plot(
+                            x_kde,
+                            y_kde,
+                            color=colores_muestras[0],
+                            linewidth=2.2,
+                            label=f"KDE (h={h_actuales[0]:.3g})",
+                        )
                     else:
                         for indice_muestra, (etiqueta, muestra) in enumerate(muestras_kde):
-                            y_kde = _evaluar_kde_gaussiana(muestra, x_kde, h_actual)
+                            y_kde = _evaluar_kde_gaussiana(
+                                muestra,
+                                x_kde,
+                                h_actuales[indice_muestra],
+                            )
                             ax.plot(
                                 x_kde,
                                 y_kde,
                                 color=colores_muestras[indice_muestra],
                                 linewidth=2.2,
-                                label=f"KDE · {etiqueta} (n={len(muestra)})"
+                                label=(
+                                    f"KDE · {etiqueta} (n={len(muestra)}, "
+                                    f"h={h_actuales[indice_muestra]:.3g})"
+                                )
                             )
 
                     etiquetas_con_linea = set()
                     for opcion in campanas_seleccionadas:
-                        muestra, xi, etiqueta = opciones_campanas[opcion]
-                        aporte = np.exp(-0.5 * ((x_kde - xi) / h_actual) ** 2)
-                        aporte /= h_actual * math.sqrt(2 * math.pi) * len(muestra)
+                        muestra, xi, etiqueta, indice_muestra = opciones_campanas[opcion]
+                        h_muestra = h_actuales[indice_muestra]
+                        aporte = np.exp(-0.5 * ((x_kde - xi) / h_muestra) ** 2)
+                        aporte /= h_muestra * math.sqrt(2 * math.pi) * len(muestra)
                         nombre_linea = (
                             f"Campanitas · {etiqueta}"
                             if etiqueta not in etiquetas_con_linea
@@ -1548,11 +1835,7 @@ def _vista_practica(df: pd.DataFrame):
                         ax.plot(
                             x_kde,
                             aporte,
-                            color=(
-                                colores_muestras[etiquetas_muestras.index(etiqueta)]
-                                if datos_comparacion is not None
-                                else "#2b5c8f"
-                            ),
+                            color=colores_muestras[indice_muestra],
                             alpha=0.35,
                             linewidth=1,
                             label=nombre_linea
@@ -1564,29 +1847,39 @@ def _vista_practica(df: pd.DataFrame):
                         ax.axvline(valores.mean(), color='red', linestyle='--', label=f"Media = {valores.mean():.2f}")
                         ax.axvline(valores.median(), color='green', linestyle='-', label=f"Mediana = {valores.median():.2f}")
                     else:
-                        ax.set_title("Comparación de densidades KDE con ancho de banda común")
+                        ax.set_title("Comparación de densidades KDE con anchos propios")
                         ax.set_xlabel("Valor observado")
                         st.caption(
-                            f"Ancho de banda común de Silverman: h = {h_silverman:.4g} "
-                            f"(aplicado: {h_actual:.4g})."
+                            "Anchos de banda Silverman por muestra: "
+                            + " · ".join(
+                                f"{dato['Muestra']}: h={dato['h_silverman']:.4g}, "
+                                f"h actual={dato['h_actual']:.4g}"
+                                for dato in estadisticos_bw
+                            )
                         )
                 ax.set_ylabel("Frecuencia (Count)" if stat_param == "count" else "Densidad de Probabilidad")
                 ax.legend()
 
                 if usar_kde:
                     with st.expander("📐 Ver cálculo paso a paso del Ancho de Banda (h - Regla de Silverman)"):
-                        st.markdown(fr"""
-                                * **Tamaño de muestra:** $n = {n_val}$
-                                * **Desviación estándar ($s$):** ${s_val:.4f}$
-                                * **Rango intercuartílico ($IQR$):** $Q_3 - Q_1 = {q3_val:.4f} - {q1_val:.4f} = {iqr_val:.4f} \implies \frac{{IQR}}{{1.34}} = {(iqr_val / 1.34):.4f}$
-                                * **Dispersión efectiva:** $\min(s,\; IQR/1.34) = {sigma_eff:.4f}$
-                                * **Ancho de banda Silverman ($h$):**
-                                  $$h = 0.9 \times {sigma_eff:.4f} \times {n_val}^{{-1/5}} = \mathbf{{{h_silverman:.4f}}}$$
-                                * **Ancho de banda aplicado (factor {factor_bw:.1f}):** $h_{{\text{{actual}}}} = \mathbf{{{h_actual:.4f}}}$
-                                """)
+                        st.dataframe(
+                            pd.DataFrame(estadisticos_bw).rename(columns={
+                                "Muestra": "Muestra",
+                                "n": "Tamaño n",
+                                "s": "Desviación estándar",
+                                "Q1": "Q1",
+                                "Q3": "Q3",
+                                "IQR": "IQR",
+                                "sigma_eff": "mín(s, IQR/1.34)",
+                                "h_silverman": "h Silverman",
+                                "h_actual": f"h actual (factor {factor_bw:.1f})",
+                            }).round(4),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
                     with st.expander(
-                        "🧮 Matriz paso a paso de la curva KDE (aporte de cada dato xi)",
+                        f"🧮 Matriz paso a paso de la curva KDE ({muestras_kde[0][0]})",
                         expanded=True
                     ):
                         st.markdown(
@@ -1599,8 +1892,8 @@ def _vista_practica(df: pd.DataFrame):
 
                         filas_matriz = []
                         for x_pt in x_grid:
-                            aportes_todos = (1.0 / (h_actual * math.sqrt(2 * math.pi))) * np.exp(
-                                -0.5 * ((x_pt - arr_vals) / h_actual) ** 2
+                            aportes_todos = (1.0 / (h_actuales[0] * math.sqrt(2 * math.pi))) * np.exp(
+                                -0.5 * ((x_pt - arr_vals) / h_actuales[0]) ** 2
                             )
                             fila = {"x": round(x_pt, 2)}
                             for idx_xi, xi_val in enumerate(xi_muestra):
