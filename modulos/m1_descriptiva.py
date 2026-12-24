@@ -1,10 +1,103 @@
 import math
+import json
+import re
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import matplotlib.pyplot as plt
 import seaborn as sns
+from scipy.interpolate import PchipInterpolator
+from scipy.stats import gaussian_kde
+from utils.cargador_datos import parsear_lista_numerica
 from utils.componentes_ui import registrar_resultado_analisis, renderizar_flujo_pedagogico
+
+
+def _renderizar_visualizador_kde(
+    datos: list[float] | None = None,
+    muestras: list[list[float]] | None = None,
+    etiquetas: list[str] | None = None,
+):
+    ruta_html = (
+        Path(__file__).resolve().parent.parent
+        / "utils"
+        / "visualizador_interactivo_de_kde.html"
+    )
+    html_kde = ruta_html.read_text(encoding="utf-8")
+
+    if datos is not None:
+        if not datos or not np.isfinite(datos).all():
+            raise ValueError("El visualizador KDE requiere valores finitos.")
+        html_kde, reemplazos = re.subn(
+            r"const DATA = \[[^\]]*\];",
+            lambda _: f"const DATA = {json.dumps(datos)};",
+            html_kde,
+            count=1,
+        )
+        if reemplazos != 1:
+            raise ValueError(f"No se encontró el arreglo DATA en {ruta_html}.")
+
+    if muestras is not None:
+        if not 2 <= len(muestras) <= 5:
+            raise ValueError("El visualizador comparativo admite de 2 a 5 muestras.")
+        nombres_muestras = etiquetas or [
+            f"Muestra {chr(65 + indice)}" for indice in range(len(muestras))
+        ]
+        if len(nombres_muestras) != len(muestras):
+            raise ValueError("Cada muestra debe tener una etiqueta.")
+        muestras_json = [
+            np.asarray(muestra, dtype=float).tolist()
+            for muestra in muestras
+        ]
+        if any(not muestra or not np.isfinite(muestra).all() for muestra in muestras_json):
+            raise ValueError("Cada muestra debe contener valores numéricos finitos.")
+        comparacion_json = json.dumps(muestras_json[1:]).replace("<", "\\u003c")
+        etiquetas_json = json.dumps(nombres_muestras).replace("<", "\\u003c")
+        html_kde, reemplazos_comparacion = re.subn(
+            r"const COMPARISON_DATA = \[\];",
+            lambda _: f"const COMPARISON_DATA = {comparacion_json};",
+            html_kde,
+            count=1,
+        )
+        html_kde, reemplazos_etiquetas = re.subn(
+            r'const SERIES_LABELS = \["Datos de ejemplo"\];',
+            lambda _: f"const SERIES_LABELS = {etiquetas_json};",
+            html_kde,
+            count=1,
+        )
+        if reemplazos_comparacion != 1 or reemplazos_etiquetas != 1:
+            raise ValueError(f"No se encontraron los marcadores de muestras en {ruta_html}.")
+
+    components.html(html_kde, height=850, scrolling=True)
+
+
+def _parsear_datos_kde(texto: str) -> list[float]:
+    return parsear_lista_numerica(texto)
+
+
+def _evaluar_kde_gaussiana(
+    valores: np.ndarray,
+    puntos: np.ndarray,
+    ancho_banda: float,
+) -> np.ndarray:
+    """Evalúa la KDE gaussiana usando el ancho de banda absoluto indicado."""
+    valores = np.asarray(valores, dtype=float)
+    puntos = np.asarray(puntos, dtype=float)
+    desviacion = float(np.std(valores, ddof=1))
+    return gaussian_kde(valores, bw_method=ancho_banda / desviacion)(puntos)
+
+
+def _curva_ojiva_suavizada(bordes: np.ndarray, conteos: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Interpola la frecuencia acumulada sin perder monotonía ni los puntos de clase."""
+    acumulada = np.r_[0, np.cumsum(conteos)]
+    interpolador = PchipInterpolator(bordes, acumulada)
+    puntos_por_clase = 60
+    x_suave = np.concatenate([
+        np.linspace(bordes[i], bordes[i + 1], puntos_por_clase, endpoint=False)
+        for i in range(len(bordes) - 1)
+    ] + [np.array([bordes[-1]])])
+    return x_suave, interpolador(x_suave)
 
 
 def calcular_estadisticos_completos(serie: pd.Series) -> dict:
@@ -361,6 +454,54 @@ def _vista_teoria():
     f2.info(r"**Paso B: Intervalos ($k$ - Sturges)**" + "\n" + r"$$k = 1 + 3,322 \cdot \log_{10}(n)$$")
     f3.info(r"**Paso C: Amplitud de clase ($A$)**" + "\n" + r"$$A = \frac{R}{k}$$")
 
+    _mostrar_teoria_kde()
+
+
+def _mostrar_teoria_kde():
+    st.divider()
+    st.subheader("5. Estimación de Densidad por Kernel (KDE)")
+    st.markdown(
+        "El histograma resume los datos en intervalos; la estimación KDE construye una curva "
+        "suave sumando una campana gaussiana centrada en cada observación. No requiere suponer "
+        "que los datos tengan distribución normal."
+    )
+
+    col_formula, col_ancho = st.columns(2)
+    with col_formula:
+        st.markdown("#### A. Fórmula de la KDE gaussiana")
+        st.markdown(r"""
+            $$\hat{f}_h(x) = \frac{1}{n}\sum_{i=1}^{n}\frac{1}{h}K\left(\frac{x-x_i}{h}\right)$$
+
+            $$K(u)=\frac{1}{\sqrt{2\pi}}e^{-u^2/2}$$
+
+            Cada $x_i$ es el centro de una campana, $h$ controla su ancho y $x$ es el punto
+            donde se calcula la densidad. La matriz de la gráfica muestra los aportes de cada
+            observación y su promedio, que corresponde a $\hat{f}_h(x)$.
+            """)
+    with col_ancho:
+        st.markdown("#### B. Ancho de banda de Silverman")
+        st.markdown(r"""
+            $$h = 0.9\min\left(s,\frac{IQR}{1.34}\right)n^{-1/5}$$
+
+            Un $h$ menor produce más detalle y posibles picos; uno mayor genera más suavidad.
+            El control de la gráfica multiplica este ancho de banda. Con factor $1$, la curva
+            usa el valor de Silverman calculado.
+            """)
+
+    st.info(
+        "En escala de **densidad**, el área de la curva es 1. En escala de **frecuencia**, "
+        "la curva se escala por el tamaño de muestra y el ancho de los intervalos para compararla "
+        "con las barras del histograma."
+    )
+    st.caption(
+        "La matriz con los datos activos se encuentra en «3. ¡Manos a la Obra!» → "
+        "«Gráficos Simples y Comparativos» → «Histograma y Densidad (KDE)»."
+    )
+    with st.expander(
+        "Ampliar sobre la función de densidad (Visualizador interactivo KDE)"
+    ):
+        _renderizar_visualizador_kde()
+
 
 def _vista_ejemplo():
     st.header("Ejemplos Resueltos Paso a Paso (Pizarra Docente)")
@@ -376,6 +517,8 @@ def _vista_ejemplo():
         ],
         horizontal=True
     )
+
+    st.divider()
 
     # ==========================================================================
     # CASO 1: DATOS SIMPLES CON n IMPAR
@@ -636,6 +779,8 @@ def _vista_practica(df: pd.DataFrame):
                         "Compare centro y dispersión entre grupos sin asumir que una diferencia descriptiva demuestra causalidad."
                     )
 
+    configuracion_intervalos = None
+
     # --- SUBPESTAÑA 2: TABLAS DE FRECUENCIAS (DISCRETA VS. INTERVALOS) ---
     with sub2:
         if cols_cat_disponibles:
@@ -827,6 +972,16 @@ def _vista_practica(df: pd.DataFrame):
                     else:
                         bins = xmin + np.arange(k_sel + 1) - k_sel / 2
                     conteos, bordes = np.histogram(serie, bins=bins)
+                    etiquetas_intervalos = [
+                        f"[{bordes[i]:.2f}, {bordes[i + 1]:.2f}{']' if i == k_sel - 1 else ')'}"
+                        for i in range(k_sel)
+                    ]
+                    configuracion_intervalos = {
+                        "variable": v_freq,
+                        "bordes": bordes,
+                        "conteos": conteos,
+                        "etiquetas": etiquetas_intervalos,
+                    }
 
                     filas = []
                     f_ac, h_ac = 0, 0.0
@@ -837,7 +992,7 @@ def _vista_practica(df: pd.DataFrame):
                         h_ac += hi
                         filas.append({
                             "Clase": i + 1,
-                            "Intervalo": f"[{bordes[i]:.2f}, {bordes[i+1]:.2f}{']' if i == k_sel-1 else ')'}",
+                            "Intervalo": etiquetas_intervalos[i],
                             "Marca (Xi)": round((bordes[i] + bordes[i+1]) / 2, 4),
                             "fi": fi,
                             "Fi": f_ac,
@@ -917,24 +1072,39 @@ def _vista_practica(df: pd.DataFrame):
 
     # --- SUBPESTAÑA 3: GRÁFICOS SIMPLES Y COMPARATIVOS ---
     with sub3:
-        grafico = st.selectbox(
-            "Seleccione el diagrama que desea proyectar:",
-            [
+        opciones_graficos = []
+        if cols_num:
+            opciones_graficos.extend([
                 "Diagrama de Cajas Comparativo (Boxplot Simple o Agrupado)",
-                "Barras de Frecuencia Categórica",
-                "Diagrama de Pareto",
-                "Diagrama de Barras Agrupadas (Comparar 2 o más muestras/categorías)",
                 "Histograma y Densidad (KDE)",
                 "Polígono de Frecuencias",
                 "Ojiva (Frecuencia Acumulada)",
-                "Diagrama Circular / Pastel",
-                "Diagrama de Dispersión (2 variables numéricas)"
-            ]
-        )
+            ])
+        if cols_cat_disponibles:
+            opciones_graficos.extend([
+                "Barras de Frecuencia Categórica",
+                "Diagrama de Pareto",
+            ])
+        if len(cols_cat_disponibles) >= 2 or (cols_num and cols_cat_disponibles):
+            opciones_graficos.append(
+                "Diagrama de Barras Agrupadas (Comparar 2 o más muestras/categorías)"
+            )
+        if cols_cat_disponibles or configuracion_intervalos is not None:
+            opciones_graficos.append("Diagrama Circular / Pastel")
+        if len(cols_num) >= 2:
+            opciones_graficos.append("Diagrama de Dispersión (2 variables numéricas)")
 
-        fig, ax = plt.subplots(figsize=(9.5, 4.8))
+        if not opciones_graficos:
+            st.info("No hay variables compatibles para construir gráficos con los datos actuales.")
+        else:
+            grafico = st.selectbox(
+                "Seleccione el diagrama que desea proyectar:",
+                opciones_graficos
+            )
+            fig, ax = plt.subplots(figsize=(9.5, 4.8))
+            mostrar_grafico = True
 
-        if grafico == "Barras de Frecuencia Categórica" and cols_cat_disponibles:
+        if opciones_graficos and grafico == "Barras de Frecuencia Categórica":
             variable_cat = st.selectbox("Variable categórica:", cols_cat_disponibles, key="bar_cat")
             vc = df[variable_cat].astype("object").fillna("Sin dato").value_counts()
             ax.bar(vc.index.astype(str), vc.values, color="#4c78a8", edgecolor="black")
@@ -942,7 +1112,7 @@ def _vista_practica(df: pd.DataFrame):
             ax.set_ylabel("Frecuencia absoluta")
             plt.xticks(rotation=25, ha="right")
 
-        elif grafico == "Diagrama de Pareto" and cols_cat_disponibles:
+        elif opciones_graficos and grafico == "Diagrama de Pareto":
             variable_cat = st.selectbox("Variable categórica:", cols_cat_disponibles, key="pareto_cat")
             vc = df[variable_cat].astype("object").fillna("Sin dato").value_counts()
             vc = vc.head(15)
@@ -963,14 +1133,31 @@ def _vista_practica(df: pd.DataFrame):
             ax_pct.set_ylim(0, 105)
             ax_pct.axhline(80, color="gray", linestyle="--", linewidth=1)
 
-        elif grafico in ("Polígono de Frecuencias", "Ojiva (Frecuencia Acumulada)") and cols_num:
+        elif opciones_graficos and grafico in ("Polígono de Frecuencias", "Ojiva (Frecuencia Acumulada)"):
             vx = st.selectbox("Variable numérica:", cols_num, key="poly_num")
-            nb = st.slider("Número de intervalos:", 3, 40, 10, key="poly_bins")
             valores = df[vx].dropna().to_numpy(dtype=float)
             if len(valores) < 2 or np.min(valores) == np.max(valores):
                 st.warning("Se necesitan al menos dos valores numéricos distintos para construir este gráfico.")
+                mostrar_grafico = False
             else:
-                conteos_g, bordes_g = np.histogram(valores, bins=nb)
+                usa_intervalos_tabla = (
+                    configuracion_intervalos is not None
+                    and vx == configuracion_intervalos["variable"]
+                )
+                if usa_intervalos_tabla:
+                    conteos_g = configuracion_intervalos["conteos"]
+                    bordes_g = configuracion_intervalos["bordes"]
+                    st.caption("Se reutilizan los intervalos seleccionados en la tabla de frecuencias.")
+                else:
+                    k_sturges = max(3, round(1 + 3.322 * math.log10(len(valores))))
+                    nb = st.slider(
+                        "Número de intervalos:",
+                        3,
+                        40,
+                        min(k_sturges, 40),
+                        key="poly_bins"
+                    )
+                    conteos_g, bordes_g = np.histogram(valores, bins=nb)
                 marcas_g = (bordes_g[:-1] + bordes_g[1:]) / 2
                 if grafico == "Polígono de Frecuencias":
                     ax.plot(marcas_g, conteos_g, marker="o", color="#4c78a8", linewidth=2)
@@ -978,19 +1165,18 @@ def _vista_practica(df: pd.DataFrame):
                     ax.set_ylabel("Frecuencia absoluta")
                 else:
                     acumulada_g = np.r_[0, np.cumsum(conteos_g)]
-                    ax.plot(
-                        bordes_g,
-                        acumulada_g,
-                        marker="o",
-                        drawstyle="steps-post",
-                        color="#e45756",
-                        linewidth=2
-                    )
-                    ax.set_title(f"Ojiva de {vx}")
+                    x_suave, acumulada_suave = _curva_ojiva_suavizada(bordes_g, conteos_g)
+                    ax.plot(x_suave, acumulada_suave, color="#e45756", linewidth=2.5)
+                    ax.scatter(bordes_g, acumulada_g, color="#e45756", s=24, zorder=3)
+                    ax.set_title(f"Ojiva suavizada de {vx}")
                     ax.set_ylabel("Frecuencia acumulada")
+                    st.caption(
+                        "Curva interpolada de forma monótona entre los límites de clase; "
+                        "los puntos muestran las frecuencias acumuladas observadas."
+                    )
                 ax.set_xlabel(vx)
 
-        elif grafico == "Diagrama de Cajas Comparativo (Boxplot Simple o Agrupado)" and cols_num:
+        elif opciones_graficos and grafico == "Diagrama de Cajas Comparativo (Boxplot Simple o Agrupado)":
             c1, c2, c3 = st.columns(3)
             vy = c1.selectbox("Variable numérica (Y):", cols_num, key="bx_y")
             vx = c2.selectbox("Agrupar por (X):", ["Ninguna"] + cols_cat_disponibles, key="bx_x")
@@ -1013,13 +1199,18 @@ def _vista_practica(df: pd.DataFrame):
                 ax.set_title(f"Comparación de {vy} por {vx}")
                 plt.xticks(rotation=25)
 
-        elif grafico == "Diagrama de Barras Agrupadas (Comparar 2 o más muestras/categorías)":
+        elif opciones_graficos and grafico == "Diagrama de Barras Agrupadas (Comparar 2 o más muestras/categorías)":
+            modos_bar = []
+            if len(cols_cat_disponibles) >= 2:
+                modos_bar.append("Frecuencias de dos variables categóricas")
+            if cols_num and cols_cat_disponibles:
+                modos_bar.append("Promedio de una variable numérica agrupada por categorías")
             modo_bar = st.radio(
                 "Tipo de comparación en barras agrupadas:",
-                ["Frecuencias de dos variables categóricas", "Promedio de una variable numérica agrupada por categorías"],
+                modos_bar,
                 horizontal=True
             )
-            if modo_bar == "Frecuencias de dos variables categóricas" and len(cols_cat_disponibles) >= 2:
+            if modo_bar == "Frecuencias de dos variables categóricas":
                 c1, c2, c3 = st.columns(3)
                 cat1 = c1.selectbox("Categoría principal (Eje X):", cols_cat_disponibles, index=0, key="bg_c1")
                 cat2 = c2.selectbox("Subgrupo comparativo (Color):", [c for c in cols_cat_disponibles if c != cat1], key="bg_c2")
@@ -1032,7 +1223,7 @@ def _vista_practica(df: pd.DataFrame):
                 ax.set_title(f"Diagrama de Barras Agrupadas: {cat1} vs. {cat2}")
                 ax.set_ylabel("Frecuencia (n)")
                 plt.xticks(rotation=25)
-            elif modo_bar == "Promedio de una variable numérica agrupada por categorías" and cols_num and cols_cat_disponibles:
+            else:
                 c1, c2, c3 = st.columns(3)
                 vy = c1.selectbox("Variable numérica (Promedio Y):", cols_num, key="bgm_y")
                 cat1 = c2.selectbox("Categoría Eje X:", cols_cat_disponibles, key="bgm_x")
@@ -1048,41 +1239,453 @@ def _vista_practica(df: pd.DataFrame):
                     sns.barplot(data=df_sub, x=cat1, y=vy, hue=cat2, palette='Set2', errorbar=('ci', 95), ax=ax)
                 ax.set_title(f"Promedio de {vy} por {cat1} (Barras con IC 95%)")
                 plt.xticks(rotation=25)
+
+        elif opciones_graficos and grafico == "Histograma y Densidad (KDE)":
+            vx = st.selectbox("Variable numérica:", cols_num, key="hk_x")
+            valores = df[vx].dropna()
+            valores = valores[np.isfinite(valores.to_numpy(dtype=float))]
+            comparar_muestras = st.radio(
+                "Modo de visualización KDE:",
+                ["Una muestra", "Comparar dos muestras"],
+                horizontal=True,
+                key="hk_mode"
+            ) == "Comparar dos muestras"
+            datos_comparacion = None
+            etiquetas_muestras = [vx, "Muestra 2"]
+            columnas_agrupacion_kde = [
+                columna for columna in cols_cat_disponibles if columna != vx
+            ]
+
+            if comparar_muestras:
+                n_comparaciones = st.slider(
+                    "Número de muestras a comparar:",
+                    min_value=2,
+                    max_value=5,
+                    value=2,
+                    key="hk_n_comparisons"
+                )
+                origenes = ["Ingresar varias muestras manuales"]
+                if columnas_agrupacion_kde:
+                    origenes.append("Comparar grupos del archivo")
+                origen = st.radio(
+                    "Origen de las muestras:",
+                    origenes,
+                    horizontal=True,
+                    key="hk_source"
+                )
+
+                if origen == "Ingresar varias muestras manuales":
+                    columnas_muestras = st.columns(n_comparaciones)
+                    datos_manuales = []
+                    nombres_manuales = []
+                    error_datos = False
+                    for indice, columna in enumerate(columnas_muestras):
+                        etiqueta = f"Muestra {chr(65 + indice)}"
+                        texto = columna.text_area(
+                            f"Datos de {etiqueta} (coma, espacio o punto y coma):",
+                            placeholder="12, 15, 16, 18, 20",
+                            key=f"hk_manual_{indice}"
+                        )
+                        nombres_manuales.append(etiqueta)
+                        if texto.strip():
+                            try:
+                                datos_manuales.append(
+                                    np.asarray(_parsear_datos_kde(texto), dtype=float)
+                                )
+                            except ValueError as exc:
+                                st.error(f"{etiqueta}: {exc}")
+                                error_datos = True
+                        else:
+                            error_datos = True
+                    if not error_datos and len(datos_manuales) == n_comparaciones:
+                        datos_comparacion = datos_manuales
+                        etiquetas_muestras = nombres_manuales
+                else:
+                    variable_grupo = st.selectbox(
+                        "Separar por:",
+                        columnas_agrupacion_kde,
+                        key="hk_group_variable"
+                    )
+                    categorias = df[variable_grupo].dropna().unique().tolist()
+                    if len(categorias) < n_comparaciones:
+                        st.warning(
+                            f"Se requieren al menos {n_comparaciones} grupos no vacíos "
+                            "para esta comparación."
+                        )
+                    else:
+                        categorias_seleccionadas = st.multiselect(
+                            "Grupos a comparar:",
+                            categorias,
+                            default=categorias[:n_comparaciones],
+                            format_func=str,
+                            key="hk_groups_selected"
+                        )
+                        if len(categorias_seleccionadas) != n_comparaciones:
+                            st.info(f"Seleccione exactamente {n_comparaciones} grupos.")
+                        else:
+                            datos_comparacion = [
+                                df.loc[df[variable_grupo] == categoria, vx]
+                                .dropna().to_numpy(dtype=float)
+                                for categoria in categorias_seleccionadas
+                            ]
+                            datos_comparacion = [
+                                muestra[np.isfinite(muestra)]
+                                for muestra in datos_comparacion
+                            ]
+                            etiquetas_muestras = [
+                                f"{variable_grupo}: {categoria}"
+                                for categoria in categorias_seleccionadas
+                            ]
+
+                if datos_comparacion is not None:
+                    valores = pd.Series(datos_comparacion[0], dtype=float)
+                else:
+                    valores = pd.Series(dtype=float)
+
+            if valores.empty:
+                if comparar_muestras and datos_comparacion is None:
+                    st.info("Ingrese dos muestras o seleccione dos grupos para construir la comparación.")
+                else:
+                    st.warning(f"La variable {vx} no tiene valores numéricos válidos.")
+                mostrar_grafico = False
             else:
-                st.warning("Se requieren columnas categóricas/numéricas compatibles para este gráfico.")
+                if comparar_muestras and datos_comparacion is not None:
+                    muestras_suficientes = all(
+                        len(muestra) > 1 and np.unique(muestra).size > 1
+                        for muestra in datos_comparacion
+                    )
+                    if not muestras_suficientes:
+                        st.warning(
+                            "Cada muestra necesita al menos dos valores numéricos distintos "
+                            "para estimar y comparar densidades."
+                        )
+                        mostrar_grafico = False
 
-        elif grafico == "Histograma y Densidad (KDE)" and cols_num:
-            c1, c2 = st.columns(2)
-            vx = c1.selectbox("Variable numérica:", cols_num, key="hk_x")
-            nb = c2.slider("Intervalos (bins):", 3, 40, 10, key="hk_b")
-            sns.histplot(data=df, x=vx, bins=nb, kde=True, color='#2b5c8f', ax=ax)
-            ax.axvline(df[vx].mean(), color='red', linestyle='--', label=f"Media = {df[vx].mean():.2f}")
-            ax.axvline(df[vx].median(), color='green', linestyle='-', label=f"Mediana = {df[vx].median():.2f}")
-            ax.legend()
+                usa_intervalos_tabla = (
+                        configuracion_intervalos is not None
+                        and vx == configuracion_intervalos["variable"]
+                )
+                if usa_intervalos_tabla:
+                    bins_hist = configuracion_intervalos["bordes"]
+                    st.caption("Se reutilizan los intervalos seleccionados en la tabla de frecuencias.")
+                else:
+                    nb = st.slider("Intervalos (bins):", 3, 40, 10, key="hk_b")
+                    bins_hist = nb
 
-        elif grafico == "Diagrama Circular / Pastel" and cols_cat_disponibles:
-            vc = st.selectbox("Variable categórica:", cols_cat_disponibles, key="pie_c")
-            cont = df[vc].astype("object").fillna("Sin dato").value_counts().head(8)
-            ax.pie(cont.values, labels=cont.index.astype(str), autopct='%1.1f%%', startangle=90, colors=sns.color_palette('pastel'))
-            ax.set_title(f"Composición porcentual de {vc}")
+                usar_kde = (
+                    len(valores) > 1
+                    and valores.nunique() > 1
+                    and (
+                        datos_comparacion is None
+                        or all(
+                            len(muestra) > 1 and np.unique(muestra).size > 1
+                            for muestra in datos_comparacion
+                        )
+                    )
+                )
 
-        elif grafico == "Diagrama de Dispersión (2 variables numéricas)" and len(cols_num) >= 2:
+                # --- NUEVOS CONTROLES DIDÁCTICOS PARA KDE ---
+                c_eje, c_bw = st.columns(2)
+                if datos_comparacion is None:
+                    modo_eje = c_eje.radio(
+                        "Escala del eje vertical (Y):",
+                        ["Frecuencia (count)", "Densidad (density - área = 1)"],
+                        horizontal=True,
+                        key="hk_stat"
+                    )
+                    stat_param = "count" if modo_eje.startswith("Frecuencia") else "density"
+                else:
+                    stat_param = "density"
+                    c_eje.info(
+                        "La comparación usa densidad (área = 1) en ambas muestras "
+                        "para comparar sus formas con una misma escala."
+                    )
+
+                datos_para_ancho = (
+                    np.concatenate(datos_comparacion)
+                    if datos_comparacion is not None
+                    else valores.to_numpy(dtype=float)
+                )
+                # En la comparación se usa un ancho común calculado con ambas muestras.
+                n_val = len(datos_para_ancho)
+                s_val = float(np.std(datos_para_ancho, ddof=1))
+                q1_val, q3_val = np.quantile(datos_para_ancho, [0.25, 0.75])
+                q1_val, q3_val = float(q1_val), float(q3_val)
+                iqr_val = q3_val - q1_val
+                sigma_eff = min(s_val, iqr_val / 1.34) if iqr_val > 0 else s_val
+                h_silverman = 0.9 * sigma_eff * (n_val ** (-1 / 5))
+
+                factor_bw = c_bw.slider(
+                    "Ajuste de ancho de banda (multiplicador de h):",
+                    min_value=0.2,
+                    max_value=2.5,
+                    value=1.0,
+                    step=0.1,
+                    help="1.0 = Regla de Silverman. < 1.0 muestra más detalle (picos); > 1.0 suaviza más.",
+                    key="hk_bw"
+                )
+                h_actual = h_silverman * factor_bw
+
+                titulo_visualizador = (
+                    "Ampliar comparación de densidades (Visualizador interactivo KDE)"
+                    if comparar_muestras
+                    else "Ampliar sobre la función de densidad (Visualizador interactivo KDE)"
+                )
+                with st.expander(titulo_visualizador):
+                    if usar_kde:
+                        if datos_comparacion is None:
+                            _renderizar_visualizador_kde(valores.dropna().tolist())
+                        else:
+                            _renderizar_visualizador_kde(
+                                valores.dropna().tolist(),
+                                datos_comparacion,
+                                etiquetas_muestras,
+                            )
+                    else:
+                        st.info(
+                            "Se necesitan al menos dos valores numéricos distintos "
+                            "en cada muestra para visualizar las KDE."
+                        )
+
+                # Dibujar histograma y KDE usando el h controlado
+                colores_muestras = (
+                    sns.color_palette("colorblind", len(datos_comparacion)).as_hex()
+                    if datos_comparacion is not None
+                    else ["#2b5c8f"]
+                )
+                if mostrar_grafico:
+                    if datos_comparacion is None:
+                        sns.histplot(
+                            x=valores,
+                            bins=bins_hist,
+                            stat=stat_param,
+                            kde=False,
+                            color='#2b5c8f',
+                            ax=ax
+                        )
+                    else:
+                        ax.hist(
+                            datos_comparacion,
+                            bins=bins_hist,
+                            density=True,
+                            alpha=0.28,
+                            label=etiquetas_muestras,
+                            color=colores_muestras,
+                            edgecolor="white"
+                        )
+
+                opciones_campanas = {}
+                if usar_kde:
+                    muestras_kde = (
+                        list(zip(etiquetas_muestras, datos_comparacion))
+                        if datos_comparacion is not None
+                        else [(vx, valores.to_numpy(dtype=float))]
+                    )
+                    for etiqueta, muestra in muestras_kde:
+                        for indice, xi in enumerate(muestra):
+                            opcion = f"{etiqueta} · dato {indice + 1} ({xi:g})"
+                            opciones_campanas[opcion] = (muestra, float(xi), etiqueta)
+
+                    mostrar_todas_campanas = st.checkbox(
+                        "Mostrar todas las campanitas individuales",
+                        value=False,
+                        key="hk_show_all_bells"
+                    )
+                    campanas_seleccionadas = list(opciones_campanas)
+                    if not mostrar_todas_campanas:
+                        campanas_seleccionadas = st.multiselect(
+                            "Elegir campanitas individuales para mostrar:",
+                            options=list(opciones_campanas),
+                            default=[],
+                            key="hk_selected_bells"
+                        )
+
+                    datos_grafica = (
+                        np.concatenate(datos_comparacion)
+                        if datos_comparacion is not None
+                        else valores.to_numpy(dtype=float)
+                    )
+                    x_kde = np.linspace(
+                        float(np.min(datos_grafica) - 3 * h_actual),
+                        float(np.max(datos_grafica) + 3 * h_actual),
+                        400
+                    )
+
+                    if datos_comparacion is None:
+                        y_kde = _evaluar_kde_gaussiana(
+                            valores.to_numpy(dtype=float),
+                            x_kde,
+                            h_actual
+                        )
+                        if stat_param == "count":
+                            if isinstance(bins_hist, (int, np.integer)):
+                                ancho_clase = (float(valores.max()) - float(valores.min())) / bins_hist
+                            else:
+                                ancho_clase = float(np.mean(np.diff(bins_hist)))
+                            y_kde *= len(valores) * ancho_clase
+                        ax.plot(x_kde, y_kde, color="#e45756", linewidth=2.2, label=f"KDE (h={h_actual:.3g})")
+                    else:
+                        for indice_muestra, (etiqueta, muestra) in enumerate(muestras_kde):
+                            y_kde = _evaluar_kde_gaussiana(muestra, x_kde, h_actual)
+                            ax.plot(
+                                x_kde,
+                                y_kde,
+                                color=colores_muestras[indice_muestra],
+                                linewidth=2.2,
+                                label=f"KDE · {etiqueta} (n={len(muestra)})"
+                            )
+
+                    etiquetas_con_linea = set()
+                    for opcion in campanas_seleccionadas:
+                        muestra, xi, etiqueta = opciones_campanas[opcion]
+                        aporte = np.exp(-0.5 * ((x_kde - xi) / h_actual) ** 2)
+                        aporte /= h_actual * math.sqrt(2 * math.pi) * len(muestra)
+                        nombre_linea = (
+                            f"Campanitas · {etiqueta}"
+                            if etiqueta not in etiquetas_con_linea
+                            else "_nolegend_"
+                        )
+                        ax.plot(
+                            x_kde,
+                            aporte,
+                            color=(
+                                colores_muestras[etiquetas_muestras.index(etiqueta)]
+                                if datos_comparacion is not None
+                                else "#2b5c8f"
+                            ),
+                            alpha=0.35,
+                            linewidth=1,
+                            label=nombre_linea
+                        )
+                        etiquetas_con_linea.add(etiqueta)
+
+                if usar_kde:
+                    if datos_comparacion is None:
+                        ax.axvline(valores.mean(), color='red', linestyle='--', label=f"Media = {valores.mean():.2f}")
+                        ax.axvline(valores.median(), color='green', linestyle='-', label=f"Mediana = {valores.median():.2f}")
+                    else:
+                        ax.set_title("Comparación de densidades KDE con ancho de banda común")
+                        ax.set_xlabel("Valor observado")
+                        st.caption(
+                            f"Ancho de banda común de Silverman: h = {h_silverman:.4g} "
+                            f"(aplicado: {h_actual:.4g})."
+                        )
+                ax.set_ylabel("Frecuencia (Count)" if stat_param == "count" else "Densidad de Probabilidad")
+                ax.legend()
+
+                if usar_kde:
+                    with st.expander("📐 Ver cálculo paso a paso del Ancho de Banda (h - Regla de Silverman)"):
+                        st.markdown(fr"""
+                                * **Tamaño de muestra:** $n = {n_val}$
+                                * **Desviación estándar ($s$):** ${s_val:.4f}$
+                                * **Rango intercuartílico ($IQR$):** $Q_3 - Q_1 = {q3_val:.4f} - {q1_val:.4f} = {iqr_val:.4f} \implies \frac{{IQR}}{{1.34}} = {(iqr_val / 1.34):.4f}$
+                                * **Dispersión efectiva:** $\min(s,\; IQR/1.34) = {sigma_eff:.4f}$
+                                * **Ancho de banda Silverman ($h$):**
+                                  $$h = 0.9 \times {sigma_eff:.4f} \times {n_val}^{{-1/5}} = \mathbf{{{h_silverman:.4f}}}$$
+                                * **Ancho de banda aplicado (factor {factor_bw:.1f}):** $h_{{\text{{actual}}}} = \mathbf{{{h_actual:.4f}}}$
+                                """)
+
+                    with st.expander(
+                        "🧮 Matriz paso a paso de la curva KDE (aporte de cada dato xi)",
+                        expanded=True
+                    ):
+                        st.markdown(
+                            "Cada celda muestra el aporte gaussiano del dato $x_i$ en el punto $x$. "
+                            "La columna KDE es el promedio de los aportes, igual que la curva graficada."
+                        )
+                        arr_vals = np.sort(valores.to_numpy(dtype=float))
+                        x_grid = np.linspace(arr_vals.min(), arr_vals.max(), 8)
+                        xi_muestra = arr_vals if len(arr_vals) <= 10 else arr_vals[:10]
+
+                        filas_matriz = []
+                        for x_pt in x_grid:
+                            aportes_todos = (1.0 / (h_actual * math.sqrt(2 * math.pi))) * np.exp(
+                                -0.5 * ((x_pt - arr_vals) / h_actual) ** 2
+                            )
+                            fila = {"x": round(x_pt, 2)}
+                            for idx_xi, xi_val in enumerate(xi_muestra):
+                                fila[f"xi={xi_val:g}"] = round(aportes_todos[idx_xi], 5)
+                            if len(arr_vals) > 10:
+                                fila["..."] = "..."
+                            fila["Suma (todas las n campanas)"] = round(float(np.sum(aportes_todos)), 5)
+                            fila["KDE = Suma / n"] = round(float(np.mean(aportes_todos)), 5)
+                            filas_matriz.append(fila)
+
+                        st.dataframe(pd.DataFrame(filas_matriz), use_container_width=True, hide_index=True)
+
+                else:
+                    st.caption("La densidad KDE requiere al menos dos valores distintos; se muestra el histograma.")
+
+        elif opciones_graficos and grafico == "Diagrama Circular / Pastel":
+            fuentes_pastel = []
+            if cols_cat_disponibles:
+                fuentes_pastel.append("Variable categórica")
+            if configuracion_intervalos is not None:
+                fuentes_pastel.append("Intervalos de la tabla de frecuencias")
+            if len(fuentes_pastel) > 1:
+                fuente_pastel = st.selectbox("Datos para las porciones:", fuentes_pastel, key="pie_tipo")
+            else:
+                fuente_pastel = fuentes_pastel[0]
+
+            if fuente_pastel == "Variable categórica":
+                vc = st.selectbox("Variable categórica:", cols_cat_disponibles, key="pie_c")
+                conteos_pastel = df[vc].astype("object").fillna("Sin dato").value_counts()
+                if len(conteos_pastel) > 8:
+                    otras = conteos_pastel.iloc[7:].sum()
+                    conteos_pastel = conteos_pastel.iloc[:7].copy()
+                    conteos_pastel.loc["Otras categorías"] = otras
+                etiquetas_pastel = conteos_pastel.index.astype(str)
+                titulo_pastel = f"Composición porcentual de {vc}"
+            else:
+                conteos_pastel = configuracion_intervalos["conteos"]
+                etiquetas_pastel = configuracion_intervalos["etiquetas"]
+                titulo_pastel = (
+                    f"Frecuencia por intervalos de {configuracion_intervalos['variable']}"
+                )
+                st.caption(
+                    "Se usan los mismos intervalos y frecuencias de la tabla continua de frecuencias."
+                )
+                conteos_pastel = conteos_pastel[conteos_pastel > 0]
+                etiquetas_pastel = np.asarray(etiquetas_pastel)[
+                    np.asarray(configuracion_intervalos["conteos"]) > 0
+                ]
+
+            ax.pie(
+                conteos_pastel,
+                labels=etiquetas_pastel,
+                autopct='%1.1f%%',
+                startangle=90,
+                colors=sns.color_palette('pastel', len(conteos_pastel))
+            )
+            ax.set_title(titulo_pastel)
+            ax.axis("equal")
+
+        elif opciones_graficos and grafico == "Diagrama de Dispersión (2 variables numéricas)":
             c1, c2, c3 = st.columns(3)
             vx = c1.selectbox("Eje X:", cols_num, index=0, key="sp_x")
-            vy = c2.selectbox("Eje Y:", cols_num, index=1, key="sp_y")
+            columnas_y = [columna for columna in cols_num if columna != vx]
+            vy = c2.selectbox("Eje Y:", columnas_y, key="sp_y")
             vh = c3.selectbox("Color por grupo:", ["Ninguna"] + cols_cat_disponibles, key="sp_h")
-            if vh == "Ninguna":
-                sns.scatterplot(data=df, x=vx, y=vy, alpha=0.7, ax=ax)
+            datos_dispersion = df[[vx, vy]].dropna()
+            if datos_dispersion.empty:
+                st.warning("No hay filas completas para las dos variables numéricas seleccionadas.")
+                mostrar_grafico = False
+            elif vh == "Ninguna":
+                sns.scatterplot(data=datos_dispersion, x=vx, y=vy, alpha=0.7, ax=ax)
             else:
-                sns.scatterplot(data=df, x=vx, y=vy, hue=vh, alpha=0.8, ax=ax)
-            ax.set_title(f"Dispersión: {vy} vs. {vx}")
+                datos_dispersion = df[[vx, vy, vh]].dropna(subset=[vx, vy])
+                sns.scatterplot(data=datos_dispersion, x=vx, y=vy, hue=vh, alpha=0.8, ax=ax)
+            if mostrar_grafico:
+                ax.set_title(f"Dispersión: {vy} vs. {vx}")
 
-        else:
-            st.warning("No hay variables del tipo requerido para el gráfico seleccionado.")
-
-        ax.grid(True, linestyle='--', alpha=0.3)
-        plt.tight_layout()
-        st.pyplot(fig)
+        if opciones_graficos:
+            if mostrar_grafico:
+                if grafico != "Diagrama Circular / Pastel":
+                    ax.grid(True, linestyle='--', alpha=0.3)
+                plt.tight_layout()
+                st.pyplot(fig)
+            else:
+                plt.close(fig)
 
 
 def mostrar_modulo_descriptiva(df: pd.DataFrame):

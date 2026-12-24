@@ -1,0 +1,1178 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Visualizador Interactivo de KDE (Estimación de Densidad por Kernel)</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Fuente Inter -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    body {
+      font-family: 'Inter', sans-serif;
+    }
+    /* Estilos suaves para los sliders */
+    input[type="range"] {
+      accent-color: #1d4ed8;
+    }
+    input[type="range"].slider-green {
+      accent-color: #059669;
+    }
+    /* Scrollbar discreta para la tabla */
+    .tabla-scroll::-webkit-scrollbar {
+      height: 8px;
+      width: 8px;
+    }
+    .tabla-scroll::-webkit-scrollbar-track {
+      background: #f1f5f9;
+      border-radius: 9999px;
+    }
+    .tabla-scroll::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    .tabla-scroll::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased min-h-screen">
+  <!-- Encabezado -->
+  <header class="bg-gradient-to-r from-slate-900 via-blue-950 to-slate-900 text-white shadow-lg">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+        <div>
+          <span class="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-blue-200 bg-blue-900/50 border border-blue-700/50 px-3 py-1 rounded-full mb-2">
+            Suite Estadística · Laboratorio Didáctico
+          </span>
+          <h1 class="text-2xl sm:text-3xl font-extrabold tracking-tight">
+            Visualizador Interactivo de KDE
+          </h1>
+          <p id="datasetDescription" class="text-slate-300 text-sm sm:text-base mt-1">
+            Estimación de Densidad por Kernel paso a paso: cómo las campanitas gaussianas se suman para formar la curva suave.
+          </p>
+        </div>
+        <div class="bg-slate-800/80 border border-slate-700 rounded-xl px-4 py-3 text-sm shrink-0">
+          <div class="text-slate-400 text-xs uppercase font-semibold tracking-wide mb-1">Fórmula KDE (Kernel Gaussiano)</div>
+          <div class="font-mono text-blue-200 text-xs sm:text-sm">
+            f&#770;<sub>h</sub>(x) = (1 / n) &Sigma; [ 1/(h&radic;2&pi;) &middot; e<sup>&minus;&frac12;((x&minus;x<sub>i</sub>)/h)&sup2;</sup> ]
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+    <!-- Panel de Estadísticos (Regla de Silverman) -->
+    <section class="bg-white rounded-2xl shadow-sm border border-slate-200 p-4 sm:p-5">
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-4">
+        <h2 class="text-base sm:text-lg font-bold text-slate-900 flex items-center gap-2">
+          <span class="inline-block w-2.5 h-2.5 rounded-full bg-blue-600"></span>
+          Cálculo automático de la Regla de Silverman
+        </h2>
+        <span id="datasetSummary" class="text-xs font-medium text-slate-500 bg-slate-100 px-3 py-1 rounded-full">
+          Datos: [12, 15, 16, 18, 19, 20, 21, 22, 22, 24, 25, 26, 28, 30, 31, 33, 35, 38, 42, 52]
+        </span>
+      </div>
+
+      <div id="silverman-cards" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+        <!-- Se llena dinámicamente por JS -->
+      </div>
+    </section>
+
+    <!-- Controles + Gráfico Principal -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <!-- Controles Interactivos -->
+      <aside class="lg:col-span-4 bg-white rounded-2xl shadow-sm border border-slate-200 p-5 space-y-5">
+        <h2 class="text-base sm:text-lg font-bold text-slate-900 border-b border-slate-100 pb-3">
+          Controles interactivos
+        </h2>
+
+        <!-- Slider 1: Factor de ancho de banda -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <label for="bwSlider" class="text-sm font-semibold text-slate-700">
+              Factor de ancho de banda (multiplicador de h)
+            </label>
+            <span id="bwFactorBadge" class="text-sm font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-lg font-mono">
+              1.0
+            </span>
+          </div>
+          <input
+            id="bwSlider"
+            type="range"
+            min="0.2"
+            max="2.5"
+            step="0.1"
+            value="1.0"
+            class="w-full h-2 bg-slate-200 rounded-lg cursor-pointer"
+          />
+          <div class="flex justify-between text-[11px] text-slate-400 font-mono">
+            <span>0.2 (más picos)</span>
+            <span>1.0 (Silverman)</span>
+            <span>2.5 (más plano)</span>
+          </div>
+          <div class="bg-blue-50/70 border border-blue-100 rounded-xl p-3 flex items-center justify-between">
+            <span class="text-xs font-medium text-blue-900">h<sub>actual</sub> = h<sub>Silverman</sub> &times; factor</span>
+            <span id="hActualVal" class="text-sm font-extrabold text-blue-800 font-mono">4.3348</span>
+          </div>
+        </div>
+
+        <!-- Slider 2: Punto de inspección x -->
+        <div class="space-y-2 pt-2 border-t border-slate-100">
+          <div class="flex items-center justify-between gap-2">
+            <label for="xSlider" class="text-sm font-semibold text-slate-700">
+              Punto de inspección x <span class="text-xs font-normal text-slate-500">(fila en Excel)</span>
+            </label>
+            <span id="xValBadge" class="text-sm font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-lg font-mono">
+              x = 22.0
+            </span>
+          </div>
+          <input
+            id="xSlider"
+            type="range"
+            min="12.0"
+            max="52.0"
+            step="0.5"
+            value="22.0"
+            class="w-full h-2 bg-slate-200 rounded-lg cursor-pointer slider-green"
+          />
+          <div class="flex justify-between text-[11px] text-slate-400 font-mono">
+            <span id="xSliderMinLabel">12.0</span>
+            <span id="xSliderMeanLabel">26.45 (Media)</span>
+            <span id="xSliderMaxLabel">52.0</span>
+          </div>
+          <div class="bg-emerald-50/80 border border-emerald-200 rounded-xl p-3 flex items-center justify-between">
+            <span id="kdeDensityLabel" class="text-xs font-medium text-emerald-900">Altura KDE(x) = Suma / 20</span>
+            <span id="kdeAtXVal" class="text-sm font-extrabold text-emerald-800 font-mono">0.00000</span>
+          </div>
+        </div>
+
+        <!-- Cálculo de área bajo la curva KDE -->
+        <div class="space-y-3 pt-3 border-t border-slate-100">
+          <label for="areaMode" class="text-sm font-semibold text-slate-700">
+            Cálculo de área (Probabilidad estimada)
+          </label>
+          <select
+            id="areaMode"
+            class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700"
+          >
+            <option value="none">Ninguna</option>
+            <option value="left">Área a la izquierda: P(X ≤ a)</option>
+            <option value="right">Área a la derecha: P(X ≥ b)</option>
+            <option value="between">Entre dos valores: P(a ≤ X ≤ b)</option>
+          </select>
+
+          <div id="areaControls" class="hidden space-y-3">
+            <div id="areaSeriesControl" class="hidden space-y-1">
+              <label for="areaSeriesSelect" class="text-xs font-medium text-slate-600">Muestra para el cálculo y sombreado:</label>
+              <select id="areaSeriesSelect" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-700"></select>
+            </div>
+            <div id="areaAControl" class="hidden space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <label id="areaALabel" for="areaASlider" class="text-xs font-medium text-slate-600">a</label>
+                <span id="areaAVal" class="text-xs font-bold font-mono text-violet-700">26.0</span>
+              </div>
+              <input
+                id="areaASlider"
+                type="range"
+                min="2"
+                max="62"
+                step="0.5"
+                value="26"
+                class="w-full h-2 bg-slate-200 rounded-lg cursor-pointer"
+              />
+            </div>
+            <div id="areaBControl" class="hidden space-y-1">
+              <div class="flex items-center justify-between gap-2">
+                <label id="areaBLabel" for="areaBSlider" class="text-xs font-medium text-slate-600">b</label>
+                <span id="areaBVal" class="text-xs font-bold font-mono text-violet-700">38.0</span>
+              </div>
+              <input
+                id="areaBSlider"
+                type="range"
+                min="2"
+                max="62"
+                step="0.5"
+                value="38"
+                class="w-full h-2 bg-slate-200 rounded-lg cursor-pointer"
+              />
+            </div>
+            <div class="rounded-xl border border-violet-200 bg-violet-50 p-3">
+              <div id="areaDescription" class="text-xs font-medium text-violet-900">Probabilidad estimada</div>
+              <div class="mt-1 flex flex-wrap items-baseline gap-x-3">
+                <span id="areaDecimal" class="font-mono text-sm font-extrabold text-violet-800">0.00000</span>
+                <span id="areaPercent" class="font-mono text-sm font-bold text-violet-700">0.00%</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Casillas de capas -->
+        <div class="space-y-2.5 pt-2 border-t border-slate-100">
+          <div class="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-1">Capas visibles</div>
+
+          <label class="flex items-center gap-3 p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer transition">
+            <input id="chkBells" type="checkbox" checked class="w-4 h-4 rounded accent-blue-700" />
+            <span id="bellToggleLabel" class="text-sm text-slate-700 font-medium">Mostrar 20 campanitas gaussianas (divididas entre n)</span>
+          </label>
+
+          <label class="flex items-center gap-3 p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer transition">
+            <input id="chkHist" type="checkbox" checked class="w-4 h-4 rounded accent-slate-600" />
+            <span class="text-sm text-slate-700 font-medium">Mostrar histograma de densidad (7 intervalos)</span>
+          </label>
+
+          <label class="flex items-center gap-3 p-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 cursor-pointer transition">
+            <input id="chkLine" type="checkbox" checked class="w-4 h-4 rounded accent-emerald-600" />
+            <span class="text-sm text-slate-700 font-medium">Mostrar línea vertical de inspección y puntos</span>
+          </label>
+        </div>
+
+        <!-- Info dinámica de hover -->
+        <div id="hoverInfo" class="bg-slate-900 text-slate-100 rounded-xl p-3.5 text-xs leading-relaxed">
+          <div class="font-semibold text-amber-300 mb-1">Tip interactivo</div>
+          Pasa el mouse sobre una campanita para resaltarla, o haz clic / arrastra directamente sobre el gráfico para mover la línea verde de inspección <strong>x</strong>.
+        </div>
+      </aside>
+
+      <!-- Gráfico Canvas -->
+      <div class="lg:col-span-8 bg-white rounded-2xl shadow-sm border border-slate-200 p-4 sm:p-5 flex flex-col">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-3">
+          <div>
+            <h2 class="text-base sm:text-lg font-bold text-slate-900">
+              Construcción gráfica de la curva KDE
+            </h2>
+            <p class="text-xs text-slate-500">
+              Cada curva celeste es una campanita gaussiana (1/n &middot; N(x<sub>i</sub>, h)). Los puntos naranjas muestran su altura en x.
+            </p>
+          </div>
+          <!-- Leyenda compacta -->
+          <div class="flex flex-wrap items-center gap-3 text-xs font-medium text-slate-600">
+            <span id="seriesLegend" class="inline-flex flex-wrap gap-3"></span>
+            <span class="inline-flex items-center gap-1.5">
+              <span class="w-2.5 h-2.5 rounded-full bg-orange-500"></span> Aporte en x
+            </span>
+            <span class="inline-flex items-center gap-1.5">
+              <span class="w-2.5 h-2.5 rounded-full bg-emerald-600"></span> Suma/n
+            </span>
+            <span class="inline-flex items-center gap-1.5">
+              <span class="w-0.5 h-3 bg-rose-600"></span> Datos x<sub>i</sub>
+            </span>
+          </div>
+        </div>
+
+        <div id="canvasContainer" class="relative w-full h-[360px] sm:h-[430px] rounded-xl border border-slate-100 bg-slate-50/40 overflow-hidden">
+          <canvas id="kdeCanvas"></canvas>
+        </div>
+
+        <!-- Mini nota pedagógica debajo del gráfico -->
+        <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div class="bg-sky-50 border border-sky-100 rounded-xl p-3 text-sky-900">
+            <strong class="font-semibold">Lectura vertical (una columna de Excel):</strong> seguir una sola campanita azul de izquierda a derecha muestra cómo decae su aporte al alejarse de su dato x<sub>i</sub>.
+          </div>
+          <div class="bg-emerald-50 border border-emerald-100 rounded-xl p-3 text-emerald-900">
+            <strong class="font-semibold">Lectura horizontal (una fila de Excel):</strong> pararse en la línea verde <strong>x</strong> y sumar todos los puntos naranjas da exactamente el punto verde superior <strong>KDE(x)</strong>.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Panel Inferior: Tabla de la fila en Excel -->
+    <section class="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+      <div class="p-4 sm:p-5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 id="tableTitle" class="text-base sm:text-lg font-bold text-slate-900">
+            Aportes de las observaciones en x = 22.0
+          </h2>
+          <p id="tableDescription" class="text-xs sm:text-sm text-slate-500">
+            Aporte exacto de cada dato x<sub>i</sub> al punto de inspección seleccionado.
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <div class="bg-orange-50 border border-orange-200 text-orange-900 px-3 py-1.5 rounded-xl font-mono">
+            Suma sin dividir: <strong id="sumRawBadge">0.00000</strong>
+          </div>
+          <div class="bg-emerald-50 border border-emerald-200 text-emerald-900 px-3 py-1.5 rounded-xl font-mono">
+            <span id="sumNormLabel">KDE(x) = Suma / 20</span>: <strong id="sumNormBadge">0.00000</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="tabla-scroll overflow-x-auto max-h-[380px]">
+        <table class="w-full text-left border-collapse text-sm">
+          <thead class="bg-slate-100 text-slate-700 sticky top-0 z-10 text-xs uppercase tracking-wider">
+            <tr>
+              <th id="tableObsHeader" class="px-4 py-3 font-semibold border-b border-slate-200">Observación</th>
+              <th class="px-4 py-3 font-semibold border-b border-slate-200">Dato x<sub>i</sub></th>
+              <th class="px-4 py-3 font-semibold border-b border-slate-200 text-right">Distancia u = (x &minus; x<sub>i</sub>) / h</th>
+              <th class="px-4 py-3 font-semibold border-b border-slate-200 text-right">Altura campanita (sin dividir entre n)</th>
+              <th id="tableContributionHeader" class="px-4 py-3 font-semibold border-b border-slate-200 text-right">Altura / 20 (aporte al KDE)</th>
+              <th class="px-4 py-3 font-semibold border-b border-slate-200 w-40">Peso visual</th>
+            </tr>
+          </thead>
+          <tbody id="excelTableBody" class="divide-y divide-slate-100 font-mono text-xs sm:text-sm">
+            <!-- Se llena dinámicamente por JS -->
+          </tbody>
+          <tfoot class="bg-slate-900 text-white sticky bottom-0 font-mono text-xs sm:text-sm">
+            <tr>
+              <td colspan="3" class="px-4 py-3 font-sans font-bold">
+                Resumen total en                 <span id="footXVal">x = 22.0</span> (<span id="footCount">20</span> campanitas)
+              </td>
+              <td id="footSumRaw" class="px-4 py-3 text-right font-bold text-amber-300">0.00000</td>
+              <td id="footSumNorm" class="px-4 py-3 text-right font-bold text-emerald-300">0.00000</td>
+              <td id="tableFormulaLabel" class="px-4 py-3 text-xs font-sans text-slate-300">KDE(x) = Suma / 20</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 text-center text-xs text-slate-400">
+    Visualizador educativo de Estimación de Densidad por Kernel (KDE) · Todos los cálculos se ejecutan localmente en el navegador.
+  </footer>
+
+  <script>
+    // =========================================================================
+    // 1. DATOS Y ESTADÍSTICOS INICIALES (REGLA DE SILVERMAN)
+    // =========================================================================
+    const DATA = [12, 15, 16, 18, 19, 20, 21, 22, 22, 24, 25, 26, 28, 30, 31, 33, 35, 38, 42, 52];
+    const COMPARISON_DATA = [];
+    const SERIES_LABELS = ["Datos de ejemplo"];
+    const SERIES = [
+      { label: SERIES_LABELS[0] || "Muestra A", data: DATA },
+      ...COMPARISON_DATA.map((data, idx) => ({
+        label: SERIES_LABELS[idx + 1] || `Muestra ${String.fromCharCode(66 + idx)}`,
+        data
+      }))
+    ];
+    const SERIES_COLORS = ["#0f172a", "#e45756", "#2b8a3e", "#8e5ea2", "#f0a202"];
+    const ALL_DATA = SERIES.flatMap(series => series.data);
+    function calcularCuantilInclusive(sortedArr, p) {
+      const n = sortedArr.length;
+      const idx = (n - 1) * p;
+      const lo = Math.floor(idx);
+      const hi = Math.ceil(idx);
+      const frac = idx - lo;
+      if (hi >= n) return sortedArr[n - 1];
+      return sortedArr[lo] + frac * (sortedArr[hi] - sortedArr[lo]);
+    }
+
+    function calcularEstadisticosSilverman(arr) {
+      const sorted = [...arr].sort((a, b) => a - b);
+      const n = sorted.length;
+      const media = sorted.reduce((acc, v) => acc + v, 0) / n;
+      const varMuestral = sorted.reduce((acc, v) => acc + (v - media) ** 2, 0) / (n - 1);
+      const s = Math.sqrt(varMuestral);
+      const q1 = calcularCuantilInclusive(sorted, 0.25);
+      const q3 = calcularCuantilInclusive(sorted, 0.75);
+      const iqr = q3 - q1;
+      const iqrScaled = iqr / 1.34;
+      const sigmaEff = Math.min(s, iqrScaled);
+      const hSilverman = 0.9 * sigmaEff * Math.pow(n, -1 / 5);
+      return { n, media, s, q1, q3, iqr, iqrScaled, sigmaEff, hSilverman };
+    }
+
+    const STATS = calcularEstadisticosSilverman(DATA);
+    const BANDWIDTH_STATS = calcularEstadisticosSilverman(ALL_DATA);
+
+    // Calcular histograma de densidad con 7 intervalos (bins)
+    const NUM_BINS = 7;
+    const DATA_MIN = Math.min(...ALL_DATA);
+    const DATA_MAX = Math.max(...ALL_DATA);
+    const BIN_WIDTH = (DATA_MAX - DATA_MIN) / NUM_BINS;
+
+    const HIST_BINS_BY_SERIES = SERIES.map(series =>
+      Array.from({ length: NUM_BINS }, (_, i) => {
+        const x0 = DATA_MIN + i * BIN_WIDTH;
+        const x1 = x0 + BIN_WIDTH;
+        const count = series.data.filter(v =>
+          i === NUM_BINS - 1 ? (v >= x0 && v <= x1) : (v >= x0 && v < x1)
+        ).length;
+        const density = count / (series.data.length * BIN_WIDTH);
+        return { x0, x1, count, density };
+      })
+    );
+
+    // Función densidad normal (kernel gaussiano escalado por h)
+    function normalPdf(x, mu, h) {
+      const u = (x - mu) / h;
+      return (1 / (h * Math.sqrt(2 * Math.PI))) * Math.exp(-0.5 * u * u);
+    }
+
+    // =========================================================================
+    // 2. ESTADO DE LA APLICACIÓN Y ELEMENTOS DEL DOM
+    // =========================================================================
+    const state = {
+      bwFactor: 1.0,
+      xInspect: BANDWIDTH_STATS.media,
+      showBells: true,
+      showHist: true,
+      showLine: true,
+      hoveredIndex: -1, // Índice de la campanita resaltada con el mouse
+      isDragging: false,
+      areaMode: "none",
+      areaA: BANDWIDTH_STATS.q1,
+      areaB: BANDWIDTH_STATS.q3,
+      areaSeriesIndex: 0
+    };
+
+    const bwSlider = document.getElementById("bwSlider");
+    const xSlider = document.getElementById("xSlider");
+    const areaMode = document.getElementById("areaMode");
+    const areaSeriesControl = document.getElementById("areaSeriesControl");
+    const areaSeriesSelect = document.getElementById("areaSeriesSelect");
+    const areaControls = document.getElementById("areaControls");
+    const areaAControl = document.getElementById("areaAControl");
+    const areaBControl = document.getElementById("areaBControl");
+    const areaALabel = document.getElementById("areaALabel");
+    const areaBLabel = document.getElementById("areaBLabel");
+    const areaASlider = document.getElementById("areaASlider");
+    const areaBSlider = document.getElementById("areaBSlider");
+    const areaAVal = document.getElementById("areaAVal");
+    const areaBVal = document.getElementById("areaBVal");
+    const areaDescription = document.getElementById("areaDescription");
+    const areaDecimal = document.getElementById("areaDecimal");
+    const areaPercent = document.getElementById("areaPercent");
+    const chkBells = document.getElementById("chkBells");
+    const chkHist = document.getElementById("chkHist");
+    const chkLine = document.getElementById("chkLine");
+    const bwFactorBadge = document.getElementById("bwFactorBadge");
+    const hActualVal = document.getElementById("hActualVal");
+    const xValBadge = document.getElementById("xValBadge");
+    const kdeAtXVal = document.getElementById("kdeAtXVal");
+    const hoverInfo = document.getElementById("hoverInfo");
+    const silvermanCards = document.getElementById("silverman-cards");
+
+    const tableTitle = document.getElementById("tableTitle");
+    const sumRawBadge = document.getElementById("sumRawBadge");
+    const sumNormBadge = document.getElementById("sumNormBadge");
+    const excelTableBody = document.getElementById("excelTableBody");
+    const footXVal = document.getElementById("footXVal");
+    const footSumRaw = document.getElementById("footSumRaw");
+    const footSumNorm = document.getElementById("footSumNorm");
+    const datasetDescription = document.getElementById("datasetDescription");
+    const datasetSummary = document.getElementById("datasetSummary");
+    const xSliderMinLabel = document.getElementById("xSliderMinLabel");
+    const xSliderMeanLabel = document.getElementById("xSliderMeanLabel");
+    const xSliderMaxLabel = document.getElementById("xSliderMaxLabel");
+    const kdeDensityLabel = document.getElementById("kdeDensityLabel");
+    const bellToggleLabel = document.getElementById("bellToggleLabel");
+    const seriesLegend = document.getElementById("seriesLegend");
+    const tableDescription = document.getElementById("tableDescription");
+    const sumNormLabel = document.getElementById("sumNormLabel");
+    const tableContributionHeader = document.getElementById("tableContributionHeader");
+    const tableFormulaLabel = document.getElementById("tableFormulaLabel");
+    const footCount = document.getElementById("footCount");
+
+    const canvas = document.getElementById("kdeCanvas");
+    const ctx = canvas.getContext("2d");
+    const canvasContainer = document.getElementById("canvasContainer");
+
+    // Dimensiones lógicas del canvas y escala de coordenadas
+    let plotRect = { left: 60, right: 24, top: 24, bottom: 44, width: 600, height: 320 };
+    const DOMAIN_PADDING = Math.max((DATA_MAX - DATA_MIN) * 0.1, BANDWIDTH_STATS.hSilverman * 2.5);
+    const X_DOMAIN_MIN = DATA_MIN - DOMAIN_PADDING;
+    const X_DOMAIN_MAX = DATA_MAX + DOMAIN_PADDING;
+    const SLIDER_STEP = (X_DOMAIN_MAX - X_DOMAIN_MIN) / 120;
+    let yDomainMax = 0.065;
+
+    xSlider.min = X_DOMAIN_MIN.toString();
+    xSlider.max = X_DOMAIN_MAX.toString();
+    xSlider.step = SLIDER_STEP.toString();
+    xSlider.value = BANDWIDTH_STATS.media.toString();
+    areaASlider.min = X_DOMAIN_MIN.toString();
+    areaASlider.max = X_DOMAIN_MAX.toString();
+    areaASlider.step = SLIDER_STEP.toString();
+    areaASlider.value = BANDWIDTH_STATS.q1.toString();
+    areaBSlider.min = X_DOMAIN_MIN.toString();
+    areaBSlider.max = X_DOMAIN_MAX.toString();
+    areaBSlider.step = SLIDER_STEP.toString();
+    areaBSlider.value = BANDWIDTH_STATS.q3.toString();
+
+    datasetDescription.textContent = SERIES.length === 1
+      ? `Estimación KDE interactiva construida con ${STATS.n} observaciones.`
+      : `Comparación interactiva de ${SERIES.length} muestras con ancho de banda común.`;
+    datasetSummary.textContent = SERIES.map(series => `${series.label}: n=${series.data.length}`).join(" · ");
+    xSliderMinLabel.textContent = X_DOMAIN_MIN.toPrecision(4);
+    xSliderMeanLabel.textContent = `${BANDWIDTH_STATS.media.toFixed(2)} (Media combinada)`;
+    xSliderMaxLabel.textContent = X_DOMAIN_MAX.toPrecision(4);
+    kdeDensityLabel.textContent = `KDE(x) se normaliza por el tamaño de cada muestra`;
+    bellToggleLabel.textContent = `Mostrar todas las campanitas de ${SERIES.length} muestra(s)`;
+    tableDescription.textContent =
+      `Aportes de ${SERIES[0].label} al punto de inspección seleccionado.`;
+    sumNormLabel.textContent = `KDE(x) = Suma / ${STATS.n} (${SERIES[0].label})`;
+    tableContributionHeader.textContent = `Altura / ${STATS.n} (aporte al KDE de ${SERIES[0].label})`;
+    tableFormulaLabel.textContent = `KDE(x) = Suma / ${STATS.n}`;
+    footCount.textContent = STATS.n.toString();
+    areaSeriesControl.classList.toggle("hidden", SERIES.length === 1);
+    areaSeriesSelect.replaceChildren();
+    SERIES.forEach((series, idx) => {
+      const option = document.createElement("option");
+      option.value = idx.toString();
+      option.textContent = series.label;
+      areaSeriesSelect.appendChild(option);
+    });
+
+    SERIES.forEach((series, idx) => {
+      const legendItem = document.createElement("span");
+      legendItem.className = "inline-flex items-center gap-1.5";
+      const swatch = document.createElement("span");
+      swatch.className = "w-4 h-1 rounded";
+      swatch.style.backgroundColor = SERIES_COLORS[idx % SERIES_COLORS.length];
+      const label = document.createElement("span");
+      label.textContent = `KDE · ${series.label} (n=${series.data.length})`;
+      legendItem.append(swatch, label);
+      seriesLegend.appendChild(legendItem);
+    });
+
+    // Renderizar tarjetas de Silverman
+    function renderSilvermanCards() {
+      const items = [
+        { label: "n (datos)", val: STATS.n, accent: "text-slate-900" },
+        { label: "Desv. est. (s)", val: STATS.s.toFixed(4), accent: "text-slate-900" },
+        { label: "Cuartil 1 (Q1)", val: STATS.q1.toFixed(2), accent: "text-slate-900" },
+        { label: "Cuartil 3 (Q3)", val: STATS.q3.toFixed(2), accent: "text-slate-900" },
+        { label: "IQR (Q3−Q1)", val: STATS.iqr.toFixed(2), accent: "text-slate-900" },
+        { label: "IQR / 1.34", val: STATS.iqrScaled.toFixed(4), accent: "text-blue-700" },
+        { label: "mín(s, IQR/1.34)", val: STATS.sigmaEff.toFixed(4), accent: "text-blue-700" },
+        {
+          label: SERIES.length > 1 ? "h Silverman común" : "h Silverman",
+          val: BANDWIDTH_STATS.hSilverman.toFixed(4),
+          accent: "text-emerald-700 font-extrabold",
+          highlight: true
+        }
+      ];
+      silvermanCards.innerHTML = items.map(item => `
+        <div class="rounded-xl p-3 border ${item.highlight ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-50 border-slate-200'}">
+          <div class="text-[11px] font-medium text-slate-500 truncate">${item.label}</div>
+          <div class="text-sm sm:text-base font-bold font-mono mt-0.5 ${item.accent}">${item.val}</div>
+        </div>
+      `).join("");
+    }
+
+    // =========================================================================
+    // 3. CONVERSIONES DE COORDENADAS DEL GRÁFICO
+    // =========================================================================
+    function getHActual() {
+      return BANDWIDTH_STATS.hSilverman * state.bwFactor;
+    }
+
+    function erf(x) {
+      const sign = x < 0 ? -1 : 1;
+      const absX = Math.abs(x);
+      const t = 1 / (1 + 0.3275911 * absX);
+      const polynomial = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+      return sign * (1 - polynomial * Math.exp(-absX * absX));
+    }
+
+    function normalCDF(z) {
+      return 0.5 * (1 + erf(z / Math.sqrt(2)));
+    }
+
+    function kdeCDF(x, h) {
+      const datos = SERIES[state.areaSeriesIndex].data;
+      return datos.reduce((sum, xi) => sum + normalCDF((x - xi) / h), 0) / datos.length;
+    }
+
+    function getAreaBounds() {
+      if (state.areaMode === "left") return [X_DOMAIN_MIN, state.areaA];
+      if (state.areaMode === "right") return [state.areaB, X_DOMAIN_MAX];
+      if (state.areaMode === "between") return [state.areaA, state.areaB];
+      return null;
+    }
+
+    function updateAreaControls() {
+      const isLeft = state.areaMode === "left";
+      const isRight = state.areaMode === "right";
+      const isBetween = state.areaMode === "between";
+      const enabled = isLeft || isRight || isBetween;
+
+      areaControls.classList.toggle("hidden", !enabled);
+      areaAControl.classList.toggle("hidden", !(isLeft || isBetween));
+      areaBControl.classList.toggle("hidden", !(isRight || isBetween));
+      areaALabel.textContent = isLeft ? "a (límite superior)" : "a (límite inferior)";
+      areaBLabel.textContent = isRight ? "b (límite inferior)" : "b (límite superior)";
+
+      areaAVal.textContent = state.areaA.toFixed(1);
+      areaBVal.textContent = state.areaB.toFixed(1);
+      areaDescription.textContent = isLeft
+        ? `P(X ≤ ${state.areaA.toFixed(1)})`
+        : isRight
+          ? `P(X ≥ ${state.areaB.toFixed(1)})`
+          : `P(${state.areaA.toFixed(1)} ≤ X ≤ ${state.areaB.toFixed(1)})`;
+
+      if (isBetween) {
+        areaBSlider.min = state.areaA.toString();
+        if (state.areaB < state.areaA) {
+          state.areaB = state.areaA;
+          areaBSlider.value = state.areaB.toString();
+        }
+      } else {
+        areaBSlider.min = X_DOMAIN_MIN.toString();
+      }
+
+      if (enabled) {
+        const h = getHActual();
+        const probability = isLeft
+          ? kdeCDF(state.areaA, h)
+          : isRight
+            ? 1 - kdeCDF(state.areaB, h)
+            : kdeCDF(state.areaB, h) - kdeCDF(state.areaA, h);
+        const boundedProbability = Math.max(0, Math.min(1, probability));
+        areaDecimal.textContent = boundedProbability.toFixed(5);
+        areaPercent.textContent = `${(boundedProbability * 100).toFixed(2)}%`;
+        if (SERIES.length > 1) {
+          areaDescription.textContent += ` · ${SERIES[state.areaSeriesIndex].label}`;
+        }
+      }
+    }
+
+    function toCanvasX(xVal) {
+      return plotRect.left + ((xVal - X_DOMAIN_MIN) / (X_DOMAIN_MAX - X_DOMAIN_MIN)) * plotRect.width;
+    }
+
+    function toDataX(px) {
+      const t = (px - plotRect.left) / plotRect.width;
+      return X_DOMAIN_MIN + t * (X_DOMAIN_MAX - X_DOMAIN_MIN);
+    }
+
+    function toCanvasY(yVal) {
+      return plotRect.top + plotRect.height - (yVal / yDomainMax) * plotRect.height;
+    }
+
+    // =========================================================================
+    // 4. DIBUJAR EL GRÁFICO EN CANVAS (ALTA RESOLUCIÓN / RESPONSIVO)
+    // =========================================================================
+    function resizeCanvas() {
+      const rect = canvasContainer.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+      canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      plotRect.left = rect.width < 480 ? 48 : 60;
+      plotRect.right = 20;
+      plotRect.top = 24;
+      plotRect.bottom = 42;
+      plotRect.width = Math.max(100, rect.width - plotRect.left - plotRect.right);
+      plotRect.height = Math.max(100, rect.height - plotRect.top - plotRect.bottom);
+    }
+
+    function drawPlot() {
+      const h = getHActual();
+      const width = canvasContainer.clientWidth;
+      const height = canvasContainer.clientHeight;
+      ctx.clearRect(0, 0, width, height);
+
+      // Muestreo fino para curvas
+      const numSamples = 320;
+      const xs = [];
+      const kdeSeries = SERIES.map(() => []);
+      let maxKde = 0;
+
+      for (let i = 0; i <= numSamples; i++) {
+        const xv = X_DOMAIN_MIN + (i / numSamples) * (X_DOMAIN_MAX - X_DOMAIN_MIN);
+        xs.push(xv);
+        SERIES.forEach((series, seriesIdx) => {
+          const sum = series.data.reduce((total, xi) => total + normalPdf(xv, xi, h), 0);
+          const yv = sum / series.data.length;
+          kdeSeries[seriesIdx].push(yv);
+          if (yv > maxKde) maxKde = yv;
+        });
+      }
+
+      const allHistDensities = HIST_BINS_BY_SERIES.flat().map(bin => bin.density);
+      const maxHist = state.showHist ? Math.max(...allHistDensities) : 0;
+      yDomainMax = Math.max(maxKde, maxHist, 0.04) * 1.18;
+
+      // 1. Cuadrícula y fondo
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 1;
+      const yTicks = 5;
+      ctx.font = "11px Inter, sans-serif";
+      ctx.fillStyle = "#64748b";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+
+      for (let i = 0; i <= yTicks; i++) {
+        const yVal = (i / yTicks) * yDomainMax;
+        const py = toCanvasY(yVal);
+        ctx.beginPath();
+        ctx.moveTo(plotRect.left, py);
+        ctx.lineTo(plotRect.left + plotRect.width, py);
+        ctx.stroke();
+        ctx.fillText(yVal.toFixed(3), plotRect.left - 8, py);
+      }
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "top";
+      for (let tick = 0; tick <= 6; tick++) {
+        const xv = X_DOMAIN_MIN + (tick / 6) * (X_DOMAIN_MAX - X_DOMAIN_MIN);
+        const px = toCanvasX(xv);
+        if (px < plotRect.left || px > plotRect.left + plotRect.width) continue;
+        ctx.beginPath();
+        ctx.strokeStyle = "#eef2f6";
+        ctx.moveTo(px, plotRect.top);
+        ctx.lineTo(px, plotRect.top + plotRect.height);
+        ctx.stroke();
+        ctx.fillStyle = "#64748b";
+        ctx.fillText(xv.toPrecision(3), px, plotRect.top + plotRect.height + 8);
+      }
+
+      // Etiquetas de ejes
+      ctx.fillStyle = "#334155";
+      ctx.font = "600 12px Inter, sans-serif";
+      ctx.fillText("Valor de la variable (x)", plotRect.left + plotRect.width / 2, plotRect.top + plotRect.height + 24);
+
+      ctx.save();
+      ctx.translate(15, plotRect.top + plotRect.height / 2);
+      ctx.rotate(-Math.PI / 2);
+      ctx.textAlign = "center";
+      ctx.fillText("Densidad f̂(x)", 0, 0);
+      ctx.restore();
+
+      // 2. Histograma de densidad (7 intervalos)
+      if (state.showHist) {
+        HIST_BINS_BY_SERIES.forEach((bins, seriesIdx) => {
+          bins.forEach(bin => {
+            const px0 = toCanvasX(bin.x0);
+            const px1 = toCanvasX(bin.x1);
+            const py = toCanvasY(bin.density);
+            const pyBase = toCanvasY(0);
+
+            ctx.globalAlpha = SERIES.length > 1 ? 0.18 : 1;
+            ctx.fillStyle = SERIES_COLORS[seriesIdx % SERIES_COLORS.length];
+            ctx.strokeStyle = SERIES_COLORS[seriesIdx % SERIES_COLORS.length];
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.rect(px0, py, px1 - px0, pyBase - py);
+            ctx.fill();
+            ctx.stroke();
+          });
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      const areaBounds = getAreaBounds();
+      if (areaBounds) {
+        const areaData = SERIES[state.areaSeriesIndex].data;
+        const [areaMin, areaMax] = areaBounds;
+        const areaXs = [areaMin, ...xs.filter(xv => xv > areaMin && xv < areaMax), areaMax];
+        ctx.beginPath();
+        ctx.moveTo(toCanvasX(areaMin), toCanvasY(0));
+        areaXs.forEach(xv => {
+          const sum = areaData.reduce((total, xi) => total + normalPdf(xv, xi, h), 0);
+          ctx.lineTo(toCanvasX(xv), toCanvasY(sum / areaData.length));
+        });
+        ctx.lineTo(toCanvasX(areaMax), toCanvasY(0));
+        ctx.closePath();
+        ctx.fillStyle = "rgba(139, 92, 246, 0.28)";
+        ctx.fill();
+      }
+
+      // 3. Las 20 campanitas gaussianas individuales (ya divididas entre n = 20)
+      if (state.showBells) {
+        SERIES.forEach((series, seriesIdx) => {
+          series.data.forEach((xi, idx) => {
+            const isHovered = seriesIdx === 0 && idx === state.hoveredIndex;
+            ctx.beginPath();
+            for (let i = 0; i <= numSamples; i++) {
+              const xv = xs[i];
+              const yBell = normalPdf(xv, xi, h) / series.data.length;
+              const px = toCanvasX(xv);
+              const py = toCanvasY(yBell);
+              if (i === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+
+            if (isHovered) {
+              ctx.strokeStyle = "rgba(249, 115, 22, 0.95)";
+              ctx.lineWidth = 2.6;
+              ctx.stroke();
+              ctx.lineTo(toCanvasX(X_DOMAIN_MAX), toCanvasY(0));
+              ctx.lineTo(toCanvasX(X_DOMAIN_MIN), toCanvasY(0));
+              ctx.closePath();
+              ctx.fillStyle = "rgba(249, 115, 22, 0.14)";
+              ctx.fill();
+            } else {
+              ctx.strokeStyle = SERIES_COLORS[seriesIdx % SERIES_COLORS.length];
+              ctx.globalAlpha = state.hoveredIndex === -1 ? 0.42 : 0.18;
+              ctx.lineWidth = 1.25;
+              ctx.stroke();
+              ctx.globalAlpha = 1;
+            }
+          });
+        });
+      }
+
+      // 4. Curva KDE total (azul oscuro y grueso)
+      kdeSeries.forEach((curve, seriesIdx) => {
+        ctx.beginPath();
+        for (let i = 0; i <= numSamples; i++) {
+          const px = toCanvasX(xs[i]);
+          const py = toCanvasY(curve[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = SERIES_COLORS[seriesIdx % SERIES_COLORS.length];
+        ctx.lineWidth = seriesIdx === 0 ? 3 : 2.5;
+        ctx.stroke();
+      });
+
+      // 5. Marcas de los 20 datos reales (xi) en el eje horizontal
+      const yAxisPx = toCanvasY(0);
+      SERIES.forEach((series, seriesIdx) => {
+        series.data.forEach((xi, idx) => {
+          const px = toCanvasX(xi);
+          const isHovered = seriesIdx === 0 && idx === state.hoveredIndex;
+          ctx.beginPath();
+          ctx.moveTo(px, yAxisPx - (isHovered ? 12 : 7));
+          ctx.lineTo(px, yAxisPx + (isHovered ? 5 : 2));
+          ctx.strokeStyle = isHovered ? "#ea580c" : SERIES_COLORS[seriesIdx % SERIES_COLORS.length];
+          ctx.lineWidth = isHovered ? 3 : 1.8;
+          ctx.stroke();
+        });
+      });
+
+      // Eje base X y eje Y
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(plotRect.left, plotRect.top);
+      ctx.lineTo(plotRect.left, yAxisPx);
+      ctx.lineTo(plotRect.left + plotRect.width, yAxisPx);
+      ctx.stroke();
+
+      // 6. Línea vertical de inspección en x y puntos naranjas / verde
+      if (state.showLine) {
+        const pxInsp = toCanvasX(state.xInspect);
+
+        ctx.save();
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = "#059669";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(pxInsp, plotRect.top);
+        ctx.lineTo(pxInsp, yAxisPx);
+        ctx.stroke();
+        ctx.restore();
+
+        let kdeYPrimary = 0;
+        SERIES.forEach((series, seriesIdx) => {
+          const sumRaw = series.data.reduce(
+            (sum, xi) => sum + normalPdf(state.xInspect, xi, h),
+            0
+          );
+          const kdeY = sumRaw / series.data.length;
+          if (seriesIdx === 0) kdeYPrimary = kdeY;
+          const pyDot = toCanvasY(kdeY);
+          if (state.showBells) {
+            ctx.beginPath();
+            ctx.arc(pxInsp, pyDot, seriesIdx === 0 ? 5.5 : 4, 0, Math.PI * 2);
+            ctx.fillStyle = SERIES_COLORS[seriesIdx % SERIES_COLORS.length];
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+        });
+
+        const pyTop = toCanvasY(kdeYPrimary);
+        ctx.beginPath();
+        ctx.arc(pxInsp, pyTop, 6.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#059669";
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        const labelText = `KDE ${SERIES[0].label}(${state.xInspect.toFixed(1)}) = ${kdeYPrimary.toFixed(5)}`;
+        ctx.font = "700 11px Inter, sans-serif";
+        const textW = ctx.measureText(labelText).width;
+        let boxX = pxInsp + 10;
+        if (boxX + textW + 14 > plotRect.left + plotRect.width) {
+          boxX = pxInsp - textW - 22;
+        }
+        const boxY = Math.max(plotRect.top + 4, pyTop - 26);
+
+        ctx.fillStyle = "rgba(6, 95, 70, 0.92)";
+        ctx.beginPath();
+        ctx.roundRect(boxX, boxY, textW + 14, 22, 6);
+        ctx.fill();
+
+        ctx.fillStyle = "#ffffff";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(labelText, boxX + 7, boxY + 11);
+      }
+    }
+
+    // =========================================================================
+    // 5. ACTUALIZAR TABLA "LA FILA DEL EXCEL EN x = [valor]"
+    // =========================================================================
+    function updateTableAndBadges() {
+      const h = getHActual();
+      const x = state.xInspect;
+
+      bwFactorBadge.textContent = state.bwFactor.toFixed(1);
+      hActualVal.textContent = h.toFixed(4);
+      xValBadge.textContent = `x = ${x.toFixed(1)}`;
+      tableTitle.textContent = `Aportes de las observaciones en x = ${x.toFixed(2)}`;
+      footXVal.textContent = `x = ${x.toFixed(1)}`;
+
+      let sumRaw = 0;
+      const rows = DATA.map((xi, idx) => {
+        const u = (x - xi) / h;
+        const raw = normalPdf(x, xi, h);
+        const norm = raw / STATS.n;
+        sumRaw += raw;
+        return { idx, xi, u, raw, norm };
+      });
+
+      const sumNorm = sumRaw / STATS.n;
+      const maxNorm = Math.max(...rows.map(r => r.norm), 1e-9);
+
+      kdeAtXVal.textContent = sumNorm.toFixed(5);
+      sumRawBadge.textContent = sumRaw.toFixed(5);
+      sumNormBadge.textContent = sumNorm.toFixed(5);
+      footSumRaw.textContent = sumRaw.toFixed(5);
+      footSumNorm.textContent = sumNorm.toFixed(5);
+
+      excelTableBody.innerHTML = rows.map(r => {
+        const pct = Math.max(0, (r.norm / maxNorm) * 100);
+        const isHovered = r.idx === state.hoveredIndex;
+        return `
+          <tr
+            data-idx="${r.idx}"
+            class="transition cursor-pointer ${isHovered ? 'bg-orange-50' : 'hover:bg-slate-50'}"
+          >
+            <td class="px-4 py-2 font-semibold ${isHovered ? 'text-orange-700' : 'text-slate-600'}">${r.idx + 1}</td>
+            <td class="px-4 py-2 font-bold text-slate-900">${r.xi}</td>
+            <td class="px-4 py-2 text-right text-slate-600">${r.u >= 0 ? '+' : ''}${r.u.toFixed(3)}</td>
+            <td class="px-4 py-2 text-right text-slate-700">${r.raw.toFixed(5)}</td>
+            <td class="px-4 py-2 text-right font-semibold ${isHovered ? 'text-orange-700' : 'text-blue-800'}">${r.norm.toFixed(5)}</td>
+            <td class="px-4 py-2">
+              <div class="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden">
+                <div
+                  class="h-full rounded-full ${isHovered ? 'bg-orange-500' : 'bg-sky-500'}"
+                  style="width: ${pct.toFixed(1)}%"
+                ></div>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join("");
+
+      // Permitir hover sobre las filas de la tabla para resaltar su campanita en el gráfico
+      excelTableBody.querySelectorAll("tr").forEach(tr => {
+        tr.addEventListener("mouseenter", () => {
+          state.hoveredIndex = parseInt(tr.dataset.idx, 10);
+          updateHoverInfo();
+          drawPlot();
+        });
+        tr.addEventListener("mouseleave", () => {
+          state.hoveredIndex = -1;
+          updateHoverInfo();
+          drawPlot();
+        });
+      });
+    }
+
+    function updateHoverInfo() {
+      if (state.hoveredIndex === -1) {
+        hoverInfo.innerHTML = `
+          <div class="font-semibold text-amber-300 mb-1">Tip interactivo</div>
+          Pasa el mouse sobre una campanita o una fila de la tabla para resaltarla, o haz clic / arrastra en el gráfico para mover la línea verde de inspección <strong>x</strong>.
+        `;
+      } else {
+        const idx = state.hoveredIndex;
+        const xi = DATA[idx];
+        const h = getHActual();
+        const raw = normalPdf(state.xInspect, xi, h);
+        const norm = raw / STATS.n;
+        hoverInfo.innerHTML = `
+          <div class="font-semibold text-orange-300 mb-1">Campanita #${idx + 1} (Observación ${idx + 1} · x<sub>i</sub> = ${xi})</div>
+          En <strong>x = ${state.xInspect.toFixed(2)}</strong>, su altura sin dividir es <strong>${raw.toFixed(5)}</strong> y su aporte al KDE (dividido entre ${STATS.n}) es <strong>${norm.toFixed(5)}</strong>.
+        `;
+      }
+    }
+
+    function updateAll() {
+      updateTableAndBadges();
+      updateHoverInfo();
+      updateAreaControls();
+      drawPlot();
+    }
+
+    // =========================================================================
+    // 6. EVENTOS DE INTERACCIÓN (SLIDERS, CHECKBOXES, MOUSE Y TOUCH)
+    // =========================================================================
+    bwSlider.addEventListener("input", () => {
+      state.bwFactor = parseFloat(bwSlider.value);
+      updateAll();
+    });
+
+    xSlider.addEventListener("input", () => {
+      state.xInspect = parseFloat(xSlider.value);
+      updateAll();
+    });
+
+    areaMode.addEventListener("change", () => {
+      state.areaMode = areaMode.value;
+      updateAreaControls();
+      drawPlot();
+    });
+
+    areaSeriesSelect.addEventListener("change", () => {
+      state.areaSeriesIndex = parseInt(areaSeriesSelect.value, 10);
+      updateAreaControls();
+      drawPlot();
+    });
+
+    areaASlider.addEventListener("input", () => {
+      state.areaA = parseFloat(areaASlider.value);
+      updateAreaControls();
+      drawPlot();
+    });
+
+    areaBSlider.addEventListener("input", () => {
+      state.areaB = parseFloat(areaBSlider.value);
+      updateAreaControls();
+      drawPlot();
+    });
+
+    chkBells.addEventListener("change", () => {
+      state.showBells = chkBells.checked;
+      drawPlot();
+    });
+
+    chkHist.addEventListener("change", () => {
+      state.showHist = chkHist.checked;
+      drawPlot();
+    });
+
+    chkLine.addEventListener("change", () => {
+      state.showLine = chkLine.checked;
+      drawPlot();
+    });
+
+    function setInspectFromPointer(clientX) {
+      const rect = canvas.getBoundingClientRect();
+      const px = clientX - rect.left;
+      const rawX = toDataX(px);
+      const clamped = Math.max(X_DOMAIN_MIN, Math.min(X_DOMAIN_MAX, rawX));
+      const snapped = X_DOMAIN_MIN
+        + Math.round((clamped - X_DOMAIN_MIN) / SLIDER_STEP) * SLIDER_STEP;
+      if (snapped !== state.xInspect) {
+        state.xInspect = snapped;
+        xSlider.value = snapped;
+        updateAll();
+      }
+    }
+
+    canvas.addEventListener("mousedown", (e) => {
+      state.isDragging = true;
+      setInspectFromPointer(e.clientX);
+    });
+
+    window.addEventListener("mouseup", () => {
+      state.isDragging = false;
+    });
+
+    canvas.addEventListener("mousemove", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const px = e.clientX - rect.left;
+      const py = e.clientY - rect.top;
+
+      if (state.isDragging) {
+        setInspectFromPointer(e.clientX);
+        return;
+      }
+
+      // Detectar si el mouse está cerca de alguna campanita
+      if (!state.showBells) {
+        if (state.hoveredIndex !== -1) {
+          state.hoveredIndex = -1;
+          updateAll();
+        }
+        return;
+      }
+
+      const xData = toDataX(px);
+      const h = getHActual();
+      let bestIdx = -1;
+      let bestDist = 14; // tolerancia en píxeles
+
+      DATA.forEach((xi, idx) => {
+        const yBell = normalPdf(xData, xi, h) / STATS.n;
+        const pyBell = toCanvasY(yBell);
+        const dist = Math.abs(py - pyBell);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      });
+
+      if (bestIdx !== state.hoveredIndex) {
+        state.hoveredIndex = bestIdx;
+        updateTableAndBadges();
+        updateHoverInfo();
+        drawPlot();
+      }
+    });
+
+    canvas.addEventListener("mouseleave", () => {
+      if (!state.isDragging && state.hoveredIndex !== -1) {
+        state.hoveredIndex = -1;
+        updateTableAndBadges();
+        updateHoverInfo();
+        drawPlot();
+      }
+    });
+
+    // Soporte táctil para arrastrar la línea verde
+    canvas.addEventListener("touchstart", (e) => {
+      if (e.touches.length > 0) {
+        state.isDragging = true;
+        setInspectFromPointer(e.touches[0].clientX);
+      }
+    }, { passive: true });
+
+    canvas.addEventListener("touchmove", (e) => {
+      if (state.isDragging && e.touches.length > 0) {
+        setInspectFromPointer(e.touches[0].clientX);
+      }
+    }, { passive: true });
+
+    canvas.addEventListener("touchend", () => {
+      state.isDragging = false;
+    });
+
+    window.addEventListener("resize", () => {
+      resizeCanvas();
+      drawPlot();
+    });
+
+    // Inicialización al cargar la página
+    window.onload = function () {
+      renderSilvermanCards();
+      updateAreaControls();
+      resizeCanvas();
+      updateAll();
+    };
+  </script>
+</body>
+</html>

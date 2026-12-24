@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -15,6 +16,57 @@ RUTA_DATOS_EJEMPLO = os.path.join(RUTA_BASE, "datos_ejemplo")
 RUTA_CARPETA_DATA = os.path.join(RUTA_BASE, "data")
 
 EXTENSIONES_SOPORTADAS = (".xlsx", ".xls", ".xlsm", ".csv", ".tsv", ".txt", ".json", ".jsonl", ".ndjson")
+
+
+def parsear_lista_numerica(texto: str) -> list[float]:
+    tokens = re.split(r"[,;\s]+", texto.strip())
+    try:
+        valores = [float(token) for token in tokens if token]
+    except ValueError as exc:
+        raise ValueError("Use números separados por comas, espacios o punto y coma.") from exc
+    if not valores or not np.isfinite(valores).all():
+        raise ValueError("Ingrese al menos un número finito.")
+    return valores
+
+
+def construir_dataframe_muestras(muestras: dict[str, list[float]]) -> pd.DataFrame:
+    if not 2 <= len(muestras) <= 5:
+        raise ValueError("Se requieren entre 2 y 5 muestras.")
+    muestras_limpias = {nombre.strip(): valores for nombre, valores in muestras.items()}
+    nombres = list(muestras_limpias)
+    if any(not nombre for nombre in nombres) or len({n.casefold() for n in nombres}) != len(nombres):
+        raise ValueError("Cada muestra debe tener un nombre único y no vacío.")
+    if any(not valores or not np.isfinite(valores).all() for valores in muestras_limpias.values()):
+        raise ValueError("Cada muestra debe contener números finitos.")
+
+    return pd.DataFrame({
+        "Muestra": [
+            nombre
+            for nombre, valores in muestras_limpias.items()
+            for _ in valores
+        ],
+        "Valor": [
+            valor
+            for valores in muestras_limpias.values()
+            for valor in valores
+        ],
+    })
+
+
+def construir_dataframe_variables(variables: dict[str, list[float]]) -> pd.DataFrame:
+    if not 2 <= len(variables) <= 6:
+        raise ValueError("Se requieren entre 2 y 6 variables.")
+    variables_limpias = {nombre.strip(): valores for nombre, valores in variables.items()}
+    nombres = list(variables_limpias)
+    if any(not nombre for nombre in nombres) or len({n.casefold() for n in nombres}) != len(nombres):
+        raise ValueError("Cada variable debe tener un nombre único y no vacío.")
+    if any(not valores or not np.isfinite(valores).all() for valores in variables_limpias.values()):
+        raise ValueError("Cada variable debe contener números finitos.")
+
+    return pd.DataFrame({
+        nombre.strip(): pd.Series(valores, dtype=float)
+        for nombre, valores in variables_limpias.items()
+    })
 
 
 def generar_dataset_academico() -> pd.DataFrame:
@@ -204,6 +256,8 @@ def gestionar_carga_datos() -> tuple[pd.DataFrame | None, dict]:
         "Archivos guardados en datos_ejemplo/",
         "Tabla manual tipo Excel (Editable)",
         "Ingresar lista manual de números",
+        "Ingresar varias muestras manuales (comparaciones)",
+        "Ingresar variables manuales (regresión)",
         "Dataset académico de demostración",
     ]
 
@@ -273,16 +327,104 @@ def gestionar_carga_datos() -> tuple[pd.DataFrame | None, dict]:
         nombre_col = st.sidebar.text_input("Nombre de la variable:", value="Datos_Muestra", key="lista_manual_col")
         nombre_fuente = f"Lista manual ({nombre_col})"
         try:
-            tokens = [
-                t.strip()
-                for t in texto.replace("\n", ",").replace(";", ",").replace(" ", ",").split(",")
-                if t.strip()
-            ]
-            valores = [float(x) for x in tokens]
-            if valores:
-                df = pd.DataFrame({nombre_col: valores})
-        except ValueError:
-            st.sidebar.error("Ingrese únicamente números válidos.")
+            df = pd.DataFrame({nombre_col: parsear_lista_numerica(texto)})
+        except ValueError as exc:
+            st.sidebar.error(str(exc))
+
+    elif fuente == "Ingresar varias muestras manuales (comparaciones)":
+        n_muestras = st.sidebar.slider(
+            "Número de muestras independientes:",
+            min_value=2,
+            max_value=5,
+            value=2,
+            key="manual_n_muestras"
+        )
+        muestras = {}
+        entrada_completa = True
+        for indice in range(n_muestras):
+            st.sidebar.markdown(f"**Muestra {indice + 1}**")
+            nombre = st.sidebar.text_input(
+                f"Nombre de la muestra {indice + 1}:",
+                value=f"Muestra {chr(65 + indice)}",
+                key=f"manual_muestra_nombre_{indice}"
+            ).strip()
+            texto = st.sidebar.text_area(
+                f"Valores de {nombre or f'Muestra {indice + 1}'}:",
+                placeholder="12, 15, 16, 18, 20",
+                key=f"manual_muestra_datos_{indice}"
+            )
+            if not nombre or not texto.strip():
+                entrada_completa = False
+                continue
+            if any(nombre.casefold() == existente.casefold() for existente in muestras):
+                st.sidebar.error("Cada muestra debe tener un nombre distinto.")
+                entrada_completa = False
+                continue
+            try:
+                muestras[nombre] = parsear_lista_numerica(texto)
+            except ValueError as exc:
+                st.sidebar.error(f"{nombre}: {exc}")
+                entrada_completa = False
+
+        if entrada_completa and len(muestras) == n_muestras:
+            try:
+                df = construir_dataframe_muestras(muestras)
+                nombre_fuente = "Muestras manuales para comparación"
+            except ValueError as exc:
+                st.sidebar.error(str(exc))
+        else:
+            st.sidebar.info("Complete el nombre y los datos de cada muestra para continuar.")
+
+    elif fuente == "Ingresar variables manuales (regresión)":
+        n_variables = st.sidebar.slider(
+            "Número de variables (Y y predictores X):",
+            min_value=2,
+            max_value=6,
+            value=3,
+            key="manual_n_variables_reg"
+        )
+        st.sidebar.caption(
+            "Ingrese variables observadas en los mismos casos y en el mismo orden. "
+            "En el módulo de regresión podrá elegir cuál es Y y cuáles son las X."
+        )
+        variables = {}
+        entrada_completa = True
+        for indice in range(n_variables):
+            nombre = st.sidebar.text_input(
+                f"Nombre de la variable {indice + 1}:",
+                value=f"Variable_{indice + 1}",
+                key=f"manual_reg_nombre_{indice}"
+            ).strip()
+            texto = st.sidebar.text_area(
+                f"Valores de {nombre or f'Variable {indice + 1}'} (en el mismo orden por fila):",
+                placeholder="1, 2, 3, 4, 5",
+                key=f"manual_reg_datos_{indice}"
+            )
+            if not nombre or not texto.strip():
+                entrada_completa = False
+                continue
+            if any(nombre.casefold() == existente.casefold() for existente in variables):
+                st.sidebar.error("Cada variable debe tener un nombre distinto.")
+                entrada_completa = False
+                continue
+            try:
+                variables[nombre] = parsear_lista_numerica(texto)
+            except ValueError as exc:
+                st.sidebar.error(f"{nombre}: {exc}")
+                entrada_completa = False
+
+        if entrada_completa and len(variables) == n_variables:
+            try:
+                df = construir_dataframe_variables(variables)
+                nombre_fuente = "Variables manuales para regresión"
+                st.sidebar.caption(
+                    "Las listas se emparejan por posición. Si tienen longitudes distintas, "
+                    "las filas incompletas no entrarán en el ajuste de regresión."
+                )
+            except ValueError as exc:
+                st.sidebar.error(str(exc))
+        else:
+            st.sidebar.info("Complete el nombre y los valores de cada variable para continuar.")
 
     else:
         df = generar_dataset_academico()
@@ -296,6 +438,8 @@ def gestionar_carga_datos() -> tuple[pd.DataFrame | None, dict]:
         entrada_manual = fuente in {
             "Tabla manual tipo Excel (Editable)",
             "Ingresar lista manual de números",
+            "Ingresar varias muestras manuales (comparaciones)",
+            "Ingresar variables manuales (regresión)",
         }
         elim_dup = st.sidebar.checkbox(
             "Eliminar filas duplicadas",
